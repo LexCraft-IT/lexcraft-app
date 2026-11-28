@@ -1,0 +1,4 @@
+# Review is requested, never awaited: the author merges at green CI (as in lexcraft-core).
+/.github/                    @capazme @LP-legal
+/src-tauri/capabilities/     @capazme @LP-legal
+/src-tauri/tauri.conf.json   @capazme @LP-legal
