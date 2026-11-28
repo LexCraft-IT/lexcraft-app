@@ -12,6 +12,9 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
+| `core/`, `web/` | submodules: lexcraft-core and lexcraft-web, shallow, at a release tag (`core` at a commit of its `develop` until its release with the local mode); `scripts/check-pins.mjs` |
+| `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
+| `scripts/build-resources.mjs` | the core's `build:local` and the web's build, into `src-tauri/resources/` |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
 
 The server and the web are never written here: they come from lexcraft-core and lexcraft-web at a release tag.
@@ -19,7 +22,9 @@ The server and the web are never written here: they come from lexcraft-core and 
 ## Commands
 
 ```bash
+git submodule update --init                            # core/ and web/ at their pins (not recursive)
 npm ci && npm test                                     # the configuration's invariants
+node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/build-resources.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 npx tauri dev                                          # the window, on this computer
 ```
