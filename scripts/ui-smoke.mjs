@@ -84,7 +84,17 @@ function serversLeft() {
 let session;
 try {
   await until('tauri-driver', () => fetch(`${DRIVER}/status`).then((r) => r.ok), 30);
-  session = (await wd('POST', '/session', { capabilities: { alwaysMatch: { 'tauri:options': { application: app } } } })).sessionId;
+  try {
+    session = (await wd('POST', '/session', { capabilities: { alwaysMatch: { 'tauri:options': { application: app } } } })).sessionId;
+  } catch (error) {
+    // Where the WebView wrote its debugging port, if anywhere: the driver looks for it in the folder it chose.
+    if (windows) {
+      const found = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+        "Get-ChildItem -Path $env:LOCALAPPDATA, $env:TEMP -Recurse -Filter DevToolsActivePort -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName + ' ' + $_.LastWriteTime.ToString('s') }"], { encoding: 'utf8' }).trim();
+      console.log(`# DevToolsActivePort files: ${found || 'none'}`);
+    }
+    throw error;
+  }
   const run = (script, args = []) => wd('POST', `/session/${session}/execute/sync`, { script, args });
   const runAsync = (script, args = []) => wd('POST', `/session/${session}/execute/async`, { script, args });
 
