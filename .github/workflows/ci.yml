@@ -76,6 +76,16 @@ jobs:
       # The installers: a macOS .app and .dmg with an ad-hoc signature, a Windows NSIS installer per user
       # (internal builds, G-655). Kept for a week, for the owners.
       - run: npx tauri build --ci
+      # The same flow with the Node inside the built app (macOS): the bundler signs it again, ad hoc and under the
+      # hardened runtime, and only the entitlements (src-tauri/Entitlements.plist) let V8 start there. The flow above
+      # runs the downloaded Node, with its own signature, and cannot see this.
+      - name: The local server's flow, with the Node of the built app (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app=src-tauri/target/release/bundle/macos/LexCraft.app
+          codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep -q com.apple.security.cs.allow-jit
+          "$app/Contents/MacOS/node" core/apps/server/scripts/local-flow.mjs
       - name: Sizes
         shell: bash
         run: |
