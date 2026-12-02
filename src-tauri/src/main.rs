@@ -9,9 +9,9 @@ mod window;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::menu::{CheckMenuItem, Menu, Submenu};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
@@ -19,6 +19,8 @@ use tauri_plugin_opener::OpenerExt;
 /// The argument the login item starts the app with: the server runs for the alerts, the window stays hidden.
 const AUTOSTART_ARG: &str = "--autostart";
 const AUTOSTART_MENU_ID: &str = "autostart";
+const QUIT_MENU_ID: &str = "quit";
+const SHOW_MENU_ID: &str = "show";
 
 /// The running server.
 #[derive(Default)]
@@ -34,6 +36,13 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
+        // G-658: closing the window only hides it; the app keeps running for the alerts. «Esci» quits.
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .manage(Running::default())
         .setup(|app| {
             let port: ServerPort = Arc::default();
@@ -98,19 +107,51 @@ fn setup_autostart(handle: &AppHandle) {
     let enabled = launcher.is_enabled().unwrap_or(false);
     let menu = Menu::default(handle).and_then(|menu| {
         let item = CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", true, enabled, None::<&str>)?;
-        let settings = Submenu::with_items(handle, "Impostazioni", true, &[&item])?;
+        let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
+        let separator = PredefinedMenuItem::separator(handle)?;
+        let settings = Submenu::with_items(handle, "Impostazioni", true, &[&item, &separator, &quit])?;
         menu.append(&settings)?;
         Ok(menu)
     });
     if let Ok(menu) = menu {
         let _ = handle.set_menu(menu);
-        handle.on_menu_event(|app, event| {
-            if event.id().as_ref() == AUTOSTART_MENU_ID {
-                let launcher = app.autolaunch();
-                let _ = if launcher.is_enabled().unwrap_or(false) { launcher.disable() } else { launcher.enable() };
-            }
-        });
     }
+    // One handler for the app menu and the tray's menu.
+    handle.on_menu_event(|app, event| match event.id().as_ref() {
+        AUTOSTART_MENU_ID => {
+            let launcher = app.autolaunch();
+            let _ = if launcher.is_enabled().unwrap_or(false) { launcher.disable() } else { launcher.enable() };
+        }
+        SHOW_MENU_ID => show_window(app),
+        // The server stops at RunEvent::Exit.
+        QUIT_MENU_ID => app.exit(0),
+        _ => {}
+    });
+    #[cfg(windows)]
+    setup_tray(handle);
+}
+
+/// On Windows the hidden app is found, opened and quit from its icon in the notification area (G-658).
+#[cfg(windows)]
+fn setup_tray(handle: &AppHandle) {
+    use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+    let menu = (|| {
+        let show = MenuItem::with_id(handle, SHOW_MENU_ID, "Apri LexCraft", true, None::<&str>)?;
+        let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, None::<&str>)?;
+        Menu::with_items(handle, &[&show, &quit])
+    })();
+    let (Ok(menu), Some(icon)) = (menu, handle.default_window_icon().cloned()) else { return };
+    let _ = TrayIconBuilder::with_id("lexcraft")
+        .icon(icon)
+        .tooltip("LexCraft")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, .. } = event {
+                show_window(tray.app_handle());
+            }
+        })
+        .build(handle);
 }
 
 /// Allowed in the window, opened in the system browser, or refused (src/window.rs).
