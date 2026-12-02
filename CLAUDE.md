@@ -12,7 +12,7 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
-| `core/`, `web/` | submodules: lexcraft-core and lexcraft-web, shallow, at a release tag (`core` at a commit of its `develop` until its release with the local mode); `scripts/check-pins.mjs` |
+| `core/`, `web/` | submodules: lexcraft-core and lexcraft-web, shallow, at a release tag (`web` may sit at a commit of its `develop` until its first release with the session cookie, A.1 step 2); `scripts/check-pins.mjs` |
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
 | `scripts/build-resources.mjs` | the core's `build:local` and the web's build, into `src-tauri/resources/` |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
