@@ -27,9 +27,21 @@ if (!archive) {
   process.exit(1);
 }
 
-const response = await fetch(`https://nodejs.org/dist/v${VERSION}/${archive.file}`);
-if (!response.ok) throw new Error(`[fetch-node] ${archive.file}: HTTP ${response.status}`);
-const bytes = Buffer.from(await response.arrayBuffer());
+// Three tries: a download from nodejs.org can stall midway on a CI runner. The checksum below still decides.
+async function download(url) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      if (attempt === 3) throw new Error(`[fetch-node] ${url}: ${error.message}`);
+      console.error(`[fetch-node] try ${attempt} failed (${error.message}); trying again`);
+      await new Promise((resolve) => setTimeout(resolve, 5000 * attempt));
+    }
+  }
+}
+const bytes = await download(`https://nodejs.org/dist/v${VERSION}/${archive.file}`);
 const digest = createHash('sha256').update(bytes).digest('hex');
 if (digest !== archive.sha256) {
   console.error(`[fetch-node] ${archive.file}: SHA-256 ${digest}, expected ${archive.sha256}. Nothing extracted.`);
