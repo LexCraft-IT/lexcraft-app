@@ -1,0 +1,7 @@
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+# Built by scripts/build-resources.mjs and scripts/fetch-node.mjs (task 2), never committed
+src-tauri/resources/
+src-tauri/binaries/
+.DS_Store

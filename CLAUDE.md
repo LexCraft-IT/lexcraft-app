@@ -1,0 +1,38 @@
+# CLAUDE.md
+
+LexCraft for the desktop (G-612, G-615): the shell that runs lexcraft-core's local server on the lawyer's encrypted
+file and shows lexcraft-web in its window. Code, comments, commits and docs are English; the app's words are Italian.
+The people who develop here are lawyers first: say plainly when a change carries a security risk.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `src-tauri/` | the Rust shell (Tauri, pinned exactly in `Cargo.toml` and `Cargo.lock`) |
+| `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
+| `ui/` | the shell's own starting page («si sta avviando»), nothing else |
+| `scripts/tests/` | `npm test`: the configuration's security invariants |
+| `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
+
+The server and the web are never written here: they come from lexcraft-core and lexcraft-web at a release tag.
+
+## Commands
+
+```bash
+npm ci && npm test                                     # the configuration's invariants
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+npx tauri dev                                          # the window, on this computer
+```
+
+## Rules
+
+- **The page at `http://127.0.0.1` gets no capability**: no IPC, no plugin, nothing under `remote`.
+  `scripts/tests/capabilities.test.mjs` fails otherwise. The window never navigates off the local server's exact
+  origin, and external links open in the system browser (lexcraft-core's spec §6: cookies ignore ports).
+- **Secrets.** The database key lives in the system's keychain (macOS) or Credential Manager (Windows) and is
+  written only to the local server's stdin, with the launch secret. Never to a file, a log or the environment.
+- **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
+  by full commit SHA. A version younger than two weeks waits.
+- **No client data, no signing material** in the repository. Signing arrives with M5 (G-655).
+- **Git flow** as in lexcraft-core: branch from `develop`, a pull request into `develop`, merged with a merge
+  commit at green CI; `main` holds releases.

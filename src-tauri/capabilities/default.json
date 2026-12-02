@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window's own starting page only. The page that lexcraft-core's local server serves at http://127.0.0.1 gets no capability at all: it is never listed under `remote` (scripts/tests/capabilities.test.mjs).",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
