@@ -1,0 +1,140 @@
+#!/usr/bin/env node
+// The UI smoke test (M2 task 7; lexcraft-core's spec §10.7): the real app, its real WebView2 window, driven through
+// tauri-driver's WebDriver on Windows (macOS has no WKWebView driver). A development build on a data folder and a
+// keychain item of the test's own (`dev_run`: no login item, no question), with the resources task 2 builds:
+// - the window reaches the local server's page and the web is signed in as the local profile, without a form;
+// - a write from the page itself (its cookie, its header) is accepted, and reads back;
+// - the window refuses to leave its origin;
+// - when the session ends the app quits and leaves no server behind.
+// It also prints the memory the shell, its server and the WebView hold, the page open and used (a measure, not a check).
+// Each check prints one line; any failure exits 1.
+//   node scripts/ui-smoke.mjs    (after fetch-node, build-resources and `cargo build`; tauri-driver on the PATH)
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const windows = process.platform === 'win32';
+const triple = /^host: (\S+)$/m.exec(execFileSync('rustc', ['-vV'], { encoding: 'utf8' }))[1];
+const app = path.join(root, 'src-tauri/target/debug', windows ? 'lexcraft.exe' : 'lexcraft');
+const work = mkdtempSync(path.join(tmpdir(), 'lexcraft-ui-smoke-'));
+const keyService = `it.lexcraft.app.ui-smoke-${randomBytes(6).toString('hex')}`;
+const DRIVER = 'http://127.0.0.1:4444';
+
+let passed = 0;
+let failed = 0;
+function check(name, ok, detail = '') {
+  if (ok) passed += 1;
+  else failed += 1;
+  console.log(`${ok ? 'ok' : 'NOT OK'} ${passed + failed} - ${name}${ok || !detail ? '' : `: ${detail}`}`);
+}
+
+const env = {
+  ...process.env,
+  LEXCRAFT_NODE: path.join(root, 'src-tauri/binaries', `node-${triple}${windows ? '.exe' : ''}`),
+  LEXCRAFT_RESOURCES: path.join(root, 'src-tauri/resources'),
+  LEXCRAFT_DATA_DIR: path.join(work, 'data'),
+  LEXCRAFT_KEY_SERVICE: keyService,
+};
+const nativeDriver = process.env.EDGEWEBDRIVER ? path.join(process.env.EDGEWEBDRIVER, 'msedgedriver.exe') : undefined;
+const driver = spawn('tauri-driver', nativeDriver ? ['--native-driver', nativeDriver] : [], { env, stdio: ['ignore', 'inherit', 'inherit'] });
+
+async function wd(method, url, body) {
+  const response = await fetch(`${DRIVER}${url}`, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`${method} ${url}: ${response.status} ${JSON.stringify(json).slice(0, 300)}`);
+  return json.value;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function until(what, test, seconds = 60) {
+  const deadline = Date.now() + seconds * 1000;
+  let last;
+  while (Date.now() < deadline) {
+    try {
+      last = await test();
+      if (last) return last;
+    } catch (error) {
+      last = error instanceof Error ? error.message : String(error);
+    }
+    await sleep(500);
+  }
+  throw new Error(`${what}: not within ${seconds} s (${String(last).slice(0, 200)})`);
+}
+
+/** The server processes this run started (their command line names its data folder). */
+function serversLeft() {
+  try {
+    const out = windows
+      ? execFileSync('powershell.exe', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*main.cjs*' } | Select-Object -ExpandProperty ProcessId"], { encoding: 'utf8' })
+      : execFileSync('pgrep', ['-f', 'resources/server/main.cjs'], { encoding: 'utf8' });
+    return out.split(/\s+/).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+let session;
+try {
+  await until('tauri-driver', () => fetch(`${DRIVER}/status`).then((r) => r.ok), 30);
+  session = (await wd('POST', '/session', { capabilities: { alwaysMatch: { 'tauri:options': { application: app } } } })).sessionId;
+  const run = (script, args = []) => wd('POST', `/session/${session}/execute/sync`, { script, args });
+  const runAsync = (script, args = []) => wd('POST', `/session/${session}/execute/async`, { script, args });
+
+  const url = await until('the server page', async () => {
+    const current = await wd('GET', `/session/${session}/url`);
+    return /^http:\/\/127\.0\.0\.1:\d+\//.test(current) ? current : null;
+  }, 90);
+  check('the window reaches the local server on 127.0.0.1', true, url);
+  const origin = new URL(url).origin;
+
+  const text = await until('the signed-in page', async () => {
+    const body = await run('return document.body ? document.body.innerText : ""');
+    return body.includes('profilo-locale') ? body : null;
+  }, 60);
+  check('the web is signed in as the local profile, without a sign-in form', text.includes('profilo-locale') && !/Accedi\s*\n.*Password/s.test(text));
+
+  const write = await runAsync(`
+    const done = arguments[arguments.length - 1];
+    fetch('/api/dossiers', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VisuaLex-Client': 'web' }, body: JSON.stringify({ name: 'Prova UI' }) })
+      .then(async (r) => { const created = await r.json(); const read = await fetch('/api/dossiers/' + created.id); done({ status: r.status, read: read.status, name: (await read.json()).name }); })
+      .catch((e) => done({ error: String(e) }));`);
+  check('a write from the page (its cookie, its header) is accepted and reads back', write.status === 201 && write.read === 200 && write.name === 'Prova UI', JSON.stringify(write));
+
+  // The memory measure (task 7): the working set of the shell, its server and the WebView, the page open and used.
+  if (windows) {
+    const sizes = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+      "'lexcraft','node*','msedgewebview2' | ForEach-Object { \$n = \$_; \$mb = [math]::Round(((Get-Process -Name \$n -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum).Sum) / 1MB); \"\$n=\$mb\" }"], { encoding: 'utf8' }).trim().split(/\s+/);
+    const total = sizes.reduce((sum, entry) => sum + Number(entry.split('=')[1] || 0), 0);
+    console.log(`# memory (working set, MB): ${sizes.join(' ')} total=${total}`);
+  }
+
+  await run("window.location.href = 'http://127.0.0.1:1/'");
+  await sleep(1500);
+  const after = await wd('GET', `/session/${session}/url`);
+  check('the window refuses another 127.0.0.1 port', after.startsWith(origin), after);
+
+  await wd('DELETE', `/session/${session}`);
+  session = undefined;
+  await until('the server stopping', () => serversLeft().length === 0, 15).catch(() => null);
+  check('the app gone, no server is left behind', serversLeft().length === 0, serversLeft().join(' '));
+} catch (error) {
+  check('the smoke test ran to its end', false, error instanceof Error ? error.message : String(error));
+} finally {
+  if (session) await wd('DELETE', `/session/${session}`).catch(() => null);
+  driver.kill();
+  // The test's own keychain item.
+  if (windows) {
+    try { execFileSync('cmdkey', [`/delete:${keyService}`], { stdio: 'ignore' }); } catch { /* none, or named otherwise */ }
+  }
+  rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
+console.log(`${passed} / ${passed + failed} checks passed`);
+process.exit(failed === 0 ? 0 : 1);

@@ -73,6 +73,16 @@ jobs:
           triple=$(rustc -vV | sed -n 's/^host: //p')
           case "$triple" in *windows*) ext=.exe ;; *) ext= ;; esac
           "src-tauri/binaries/node-$triple$ext" core/apps/server/scripts/local-flow.mjs
+      # The UI smoke test (task 7): the real app and its WebView2 window, driven by tauri-driver on Windows (macOS has
+      # no WKWebView driver; there the local flow above and a manual pass stand). A debug build, so that the test runs
+      # on a data folder and a keychain item of its own. The runner's Edge driver (EDGEWEBDRIVER) follows its WebView2.
+      - name: The UI smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo install tauri-driver --version 2.1.0 --locked
+          cargo build --locked --manifest-path src-tauri/Cargo.toml
+          node scripts/ui-smoke.mjs
       # The installers: a macOS .app and .dmg with an ad-hoc signature, a Windows NSIS installer per user
       # (internal builds, G-655). Kept for a week, for the owners.
       - run: npx tauri build --ci
