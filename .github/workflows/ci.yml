@@ -75,7 +75,22 @@ jobs:
           "src-tauri/binaries/node-$triple$ext" core/apps/server/scripts/local-flow.mjs
       # The UI smoke test (task 7): the real app and its WebView2 window, driven by tauri-driver on Windows (macOS has
       # no WKWebView driver; there the local flow above and a manual pass stand). A debug build, so that the test runs
-      # on a data folder and a keychain item of its own. The runner's Edge driver (EDGEWEBDRIVER) follows its WebView2.
+      # on a data folder and a keychain item of its own. The Edge driver must be the WebView2 runtime's version, not
+      # the Edge browser's the runner carries (EDGEWEBDRIVER): a mismatch fails as «DevToolsActivePort file doesn't
+      # exist». So the runtime's version is read from the registry and its driver fetched from Microsoft.
+      - name: The Edge driver of the WebView2 runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $version = (Get-ItemProperty -Path $key).pv
+          $browser = if ($env:EDGEWEBDRIVER) { & (Join-Path $env:EDGEWEBDRIVER 'msedgedriver.exe') --version } else { 'none' }
+          Write-Output "WebView2 runtime $version; the runner's driver: $browser"
+          $dir = Join-Path $env:RUNNER_TEMP 'edgedriver'
+          Invoke-WebRequest -Uri "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip" -OutFile "$dir.zip"
+          Expand-Archive -Path "$dir.zip" -DestinationPath $dir -Force
+          & (Join-Path $dir 'msedgedriver.exe') --version
+          "EDGEWEBDRIVER=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: The UI smoke test (Windows)
         if: runner.os == 'Windows'
         shell: bash
