@@ -58,7 +58,12 @@ fn main() {
             }
             let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG);
             // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            let builder = match driver_browser_args() {
+                Some(args) => builder.additional_browser_args(&args),
+                None => builder,
+            };
+            builder
                 .visible(!at_login)
                 .title("LexCraft")
                 .inner_size(1280.0, 820.0)
@@ -293,6 +298,19 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let page = Url::parse(&format!("http://127.0.0.1:{}/", server.port)).map_err(|e| fail(e.to_string()))?;
     window.navigate(page).map_err(|e| fail(e.to_string()))?;
     Ok(server)
+}
+
+/// The WebDriver's browser arguments, in a development run only (the UI smoke test, `scripts/ui-smoke.mjs`).
+/// msedgedriver turns on the WebView's remote debugging through WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, but wry always
+/// sets the WebView2 arguments itself, so the variable is not applied and the driver never attaches. In a development
+/// run they are added to wry's own defaults, which a window given arguments of its own no longer gets. A release build
+/// never reads the variable: its window is never opened to a debugger this way.
+fn driver_browser_args() -> Option<String> {
+    if !cfg!(windows) || dev_run().is_none() {
+        return None;
+    }
+    let extra = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().filter(|args| !args.trim().is_empty())?;
+    Some(format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection {extra}"))
 }
 
 /// A development run on a data folder of its own (LEXCRAFT_DATA_DIR, debug builds only): it touches nothing of the
