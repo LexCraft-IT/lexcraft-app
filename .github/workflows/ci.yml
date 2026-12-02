@@ -63,6 +63,8 @@ jobs:
         with:
           name: web
           path: src-tauri/resources/web
+      # The shell's own start and stop of that server: READY, one process per folder, stdin closed, the folder again.
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored the_local_server
       # The core's own flow (19 checks) against the server just built, run by the Node binary the app will ship.
       - name: The local server's flow, with the shipped Node
         shell: bash

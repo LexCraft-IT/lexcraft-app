@@ -67,12 +67,17 @@ pub fn database_key(entry: &Entry, data_file_exists: bool) -> Result<String, Key
         Ok(_) => Err(KeyError::Malformed),
         Err(Error::NoEntry) if data_file_exists => Err(KeyError::MissingForExistingData),
         Err(Error::NoEntry) => {
-            let key = hex(&random_bytes()?);
+            let key = new_key()?;
             entry.set_password(&key)?;
             Ok(key)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// A new database key (also for tests of the server).
+pub fn new_key() -> Result<String, KeyError> {
+    Ok(hex(&random_bytes()?))
 }
 
 /// A new launch secret: 32 random bytes, base64url without padding (43 characters, the core's `LAUNCH_SECRET`).
