@@ -26,6 +26,33 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "externalBin": [
+      "binaries/node"
+    ],
+    "resources": {
+      "resources/server/": "server/",
+      "resources/web/": "web/"
+    },
+    "copyright": "LexCraft — MPL-2.0",
+    "category": "Productivity",
+    "shortDescription": "LexCraft sul computer: il lavoro dell’avvocato in un file cifrato",
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "12.0"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "Italian",
+          "English"
+        ],
+        "displayLanguageSelector": false
+      }
+    }
   }
 }
