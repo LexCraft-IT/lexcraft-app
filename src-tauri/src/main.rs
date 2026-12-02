@@ -3,14 +3,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod key;
+mod notify;
 mod sidecar;
 mod window;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tauri::menu::{CheckMenuItem, Menu, Submenu};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+
+/// The argument the login item starts the app with: the server runs for the alerts, the window stays hidden.
+const AUTOSTART_ARG: &str = "--autostart";
+const AUTOSTART_MENU_ID: &str = "autostart";
 
 /// The running server.
 #[derive(Default)]
@@ -22,20 +30,20 @@ type ServerPort = Arc<Mutex<Option<u16>>>;
 fn main() {
     let app = tauri::Builder::default()
         // First, as the plugin asks: a second launch focuses this window instead of starting another server.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-        }))
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_window(app)))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
         .manage(Running::default())
         .setup(|app| {
             let port: ServerPort = Arc::default();
             let (on_nav, on_new) = (app.handle().clone(), app.handle().clone());
             let (nav_port, new_port) = (Arc::clone(&port), Arc::clone(&port));
+            setup_autostart(app.handle());
+            let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG);
             // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .visible(!at_login)
                 .title("LexCraft")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(900.0, 600.0)
@@ -55,13 +63,54 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("LexCraft could not start");
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|handle, event| match event {
+        RunEvent::Exit => {
             if let Some(server) = handle.state::<Running>().0.lock().unwrap().take() {
                 server.stop();
             }
         }
+        // The Dock icon of an app started at login, with its window hidden.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_window(handle),
+        _ => {}
     });
+}
+
+fn show_window(handle: &AppHandle) {
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// G-635: alerts reach the lawyer with the window closed, so the app opens at login by default, without a window.
+/// The default is set once (a marker in the app's config folder); afterwards the menu item is the lawyer's choice.
+fn setup_autostart(handle: &AppHandle) {
+    let launcher = handle.autolaunch();
+    if let Ok(dir) = handle.path().app_config_dir() {
+        let marker = dir.join("autostart-default-set");
+        if !marker.exists() && std::fs::create_dir_all(&dir).is_ok() {
+            let _ = launcher.enable();
+            let _ = std::fs::write(&marker, b"");
+        }
+    }
+    let enabled = launcher.is_enabled().unwrap_or(false);
+    let menu = Menu::default(handle).and_then(|menu| {
+        let item = CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", true, enabled, None::<&str>)?;
+        let settings = Submenu::with_items(handle, "Impostazioni", true, &[&item])?;
+        menu.append(&settings)?;
+        Ok(menu)
+    });
+    if let Ok(menu) = menu {
+        let _ = handle.set_menu(menu);
+        handle.on_menu_event(|app, event| {
+            if event.id().as_ref() == AUTOSTART_MENU_ID {
+                let launcher = app.autolaunch();
+                let _ = if launcher.is_enabled().unwrap_or(false) { launcher.disable() } else { launcher.enable() };
+            }
+        });
+    }
 }
 
 /// Allowed in the window, opened in the system browser, or refused (src/window.rs).
@@ -111,7 +160,11 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     };
     let launch = key::launch_secret().map_err(|e| fail(e.to_string()))?;
     let paths = sidecar::Paths { node: node_path(), main: resource(handle, "server/main.cjs")?, web: resource(handle, "web")?, data, log: log.clone() };
-    let server = match sidecar::start(&paths, &key, &launch) {
+    let notices = handle.clone();
+    let on_notice = move |notice: notify::Notice| {
+        let _ = notices.notification().builder().title("LexCraft").body(notice.text).show();
+    };
+    let server = match sidecar::start(&paths, &key, &launch, on_notice) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
