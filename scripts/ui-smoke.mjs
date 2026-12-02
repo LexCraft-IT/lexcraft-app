@@ -73,7 +73,8 @@ async function until(what, test, seconds = 60) {
 function serversLeft() {
   try {
     const out = windows
-      ? execFileSync('powershell.exe', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*main.cjs*' } | Select-Object -ExpandProperty ProcessId"], { encoding: 'utf8' })
+      // Node processes only: the query's own command line holds the words it looks for.
+      ? execFileSync('powershell.exe', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'node*' -and $_.CommandLine -like '*main.cjs*' } | Select-Object -ExpandProperty ProcessId"], { encoding: 'utf8' })
       : execFileSync('pgrep', ['-f', 'resources/server/main.cjs'], { encoding: 'utf8' });
     return out.split(/\s+/).filter(Boolean);
   } catch {
