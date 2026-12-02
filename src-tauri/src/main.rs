@@ -99,18 +99,29 @@ fn show_window(handle: &AppHandle) {
 
 /// G-635: alerts reach the lawyer with the window closed, so the app opens at login by default, without a window.
 /// The default is set once (a marker in the app's config folder); afterwards the menu item is the lawyer's choice.
+/// The login item names the app's path: it is written again at each start, so it follows the app when it moves (out
+/// of a disk image into Applications, or after an update). An app run from where it cannot stay (`unsettled`) never
+/// writes one, nor sets the default: that waits for the app's own place.
 fn setup_autostart(handle: &AppHandle) {
     let launcher = handle.autolaunch();
-    if let Ok(dir) = handle.path().app_config_dir() {
-        let marker = dir.join("autostart-default-set");
-        if !marker.exists() && std::fs::create_dir_all(&dir).is_ok() {
+    let settled = std::env::current_exe().map(|exe| !unsettled(&exe)).unwrap_or(false);
+    if settled {
+        if let Ok(dir) = handle.path().app_config_dir() {
+            let marker = dir.join("autostart-default-set");
+            if !marker.exists() && std::fs::create_dir_all(&dir).is_ok() {
+                let _ = launcher.enable();
+                let _ = std::fs::write(&marker, b"");
+            }
+        }
+        // Enabled: written again with this start's path (an item left pointing at an ejected disk image included).
+        if launcher.is_enabled().unwrap_or(false) {
             let _ = launcher.enable();
-            let _ = std::fs::write(&marker, b"");
         }
     }
     let enabled = launcher.is_enabled().unwrap_or(false);
     let menu = Menu::default(handle).and_then(|menu| {
-        let item = CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", true, enabled, None::<&str>)?;
+        // From a disk image the item stays as it is and cannot be changed: it would name a path that goes with the image.
+        let item = CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", settled, enabled, None::<&str>)?;
         let folder = MenuItem::with_id(handle, FOLDER_MENU_ID, "Cartella delle pratiche…", true, None::<&str>)?;
         let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
         let separator = PredefinedMenuItem::separator(handle)?;
@@ -325,8 +336,28 @@ fn js_string(text: &str) -> String {
     out
 }
 
+/// Whether the app runs from a place it cannot stay (macOS): a mounted disk image (/Volumes/…), or the random,
+/// read-only copy Gatekeeper runs a quarantined app from (App Translocation). A login item there would point at a
+/// path that goes away.
+fn unsettled(exe: &std::path::Path) -> bool {
+    cfg!(target_os = "macos") && (exe.starts_with("/Volumes") || exe.components().any(|part| part.as_os_str() == "AppTranslocation"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_disk_image_or_a_translocated_copy_is_no_place_for_a_login_item() {
+        use std::path::Path;
+        let on_mac = cfg!(target_os = "macos");
+        assert_eq!(super::unsettled(Path::new("/Volumes/LexCraft/LexCraft.app/Contents/MacOS/lexcraft")), on_mac);
+        assert_eq!(
+            super::unsettled(Path::new("/private/var/folders/x/T/AppTranslocation/0A1B/d/LexCraft.app/Contents/MacOS/lexcraft")),
+            on_mac
+        );
+        assert!(!super::unsettled(Path::new("/Applications/LexCraft.app/Contents/MacOS/lexcraft")));
+        assert!(!super::unsettled(Path::new("/Users/a/Applications/LexCraft.app/Contents/MacOS/lexcraft")));
+    }
+
     #[test]
     fn js_string_escapes_what_would_break_out() {
         assert_eq!(super::js_string("a\"b\\c\nd</p>"), "\"a\\\"b\\\\c\\nd\\u003c/p>\"");
