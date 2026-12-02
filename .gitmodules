@@ -1,0 +1,8 @@
+[submodule "core"]
+	path = core
+	url = https://github.com/LexCraft-IT/lexcraft-core.git
+	shallow = true
+[submodule "web"]
+	path = web
+	url = https://github.com/LexCraft-IT/lexcraft-web.git
+	shallow = true
