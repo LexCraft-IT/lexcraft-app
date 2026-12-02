@@ -65,8 +65,13 @@ pub fn launch_line(key: &str, launch: &str) -> String {
     format!("key={key} launch={launch}\n")
 }
 
-/// Starts the server and waits for its READY line.
-pub fn start(paths: &Paths, key: &str, launch: &str) -> Result<Server, StartError> {
+/// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`.
+pub fn start(
+    paths: &Paths,
+    key: &str,
+    launch: &str,
+    on_notice: impl Fn(crate::notify::Notice) + Send + 'static,
+) -> Result<Server, StartError> {
     std::fs::create_dir_all(&paths.data)?;
     if let Some(dir) = paths.log.parent() {
         std::fs::create_dir_all(dir)?;
@@ -114,6 +119,8 @@ pub fn start(paths: &Paths, key: &str, launch: &str) -> Result<Server, StartErro
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(port) = parse_ready(&line) {
                 let _ = ready.send(port);
+            } else if let Some(notice) = crate::notify::parse_notify(&line) {
+                on_notice(notice);
             }
         }
     });
@@ -210,10 +217,10 @@ mod tests {
         };
         let key = crate::key::new_key().unwrap();
 
-        let first = start(&paths, &key, &crate::key::launch_secret().unwrap()).expect("READY");
+        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| ()).expect("READY");
         assert!(first.port >= PREFERRED_PORT);
         // A second process on the same folder is refused, with the server's own words.
-        match start(&paths, &key, &crate::key::launch_secret().unwrap()) {
+        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| ()) {
             Err(StartError::Exited { stderr, .. }) => assert!(stderr.contains("another LexCraft process"), "{stderr}"),
             Err(other) => panic!("unexpected: {other:?}"),
             Ok(_) => panic!("a second server started on the same folder"),
@@ -223,7 +230,7 @@ mod tests {
         assert_eq!(first.stop(), Some(0));
         assert!(t0.elapsed() < STOP_GRACE);
         // The folder opens again, with the same key.
-        let again = start(&paths, &key, &crate::key::launch_secret().unwrap()).expect("READY again");
+        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| ()).expect("READY again");
         drop(again);
         let _ = std::fs::remove_dir_all(&work);
     }
