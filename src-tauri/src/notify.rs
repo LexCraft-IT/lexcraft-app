@@ -4,8 +4,9 @@
 
 /// The most characters a notification shows; a longer text is cut, with «…».
 pub const MAX_CHARS: usize = 200;
-/// The most base64 characters read (1 KiB of text).
-const MAX_BASE64: usize = 1368;
+/// The most base64 characters read (4 KiB of text): a longer line is not a notice. A text that fits is cut to
+/// MAX_CHARS after decoding, so a long notice is shortened, never dropped.
+const MAX_BASE64: usize = 5464;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -86,6 +87,18 @@ mod tests {
         assert_eq!(parse_notify("LEXCRAFT_NOTIFY count=1 text=w6g=\r").unwrap().text, "è");
     }
 
+    /// The very line lexcraft-core writes (`noticeLine(3, …)` in apps/server/src/work/notice.ts, core #792, and its
+    /// test «the line for the shell»): the shell reads what the core writes.
+    #[test]
+    fn reads_the_line_the_core_writes() {
+        assert_eq!(
+            parse_notify("LEXCRAFT_NOTIFY count=3 text=MiBzY2FkZW56ZSBvZ2dpLCAxIHVkaWVuemEgZG9tYW5pIOKAlCDDqCBwacO5"),
+            Some(Notice { count: 3, text: "2 scadenze oggi, 1 udienza domani — è più".into() })
+        );
+        // With the newline the core ends it with, as the stdout reader may hand it over.
+        assert_eq!(parse_notify("LEXCRAFT_NOTIFY count=3 text=MiBzY2FkZW56ZSBvZ2dpLCAxIHVkaWVuemEgZG9tYW5pIOKAlCDDqCBwacO5\n".trim_end_matches('\n')).unwrap().count, 3);
+    }
+
     #[test]
     fn ignores_anything_malformed() {
         for line in [
@@ -104,12 +117,12 @@ mod tests {
         ] {
             assert_eq!(parse_notify(line), None, "{line}");
         }
-        assert_eq!(parse_notify(&format!("LEXCRAFT_NOTIFY count=1 text={}", "QUFB".repeat(400))), None);
+        assert_eq!(parse_notify(&format!("LEXCRAFT_NOTIFY count=1 text={}", "QUFB".repeat(1400))), None);
     }
 
     #[test]
     fn cuts_long_text_and_blanks_control_characters() {
-        let long = "QUFB".repeat(100); // 300 × «A»
+        let long = "QUFB".repeat(1000); // 3000 × «A», within the line's limit: cut, not dropped
         let notice = parse_notify(&format!("LEXCRAFT_NOTIFY count=1 text={long}")).unwrap();
         assert_eq!(notice.text.chars().count(), MAX_CHARS);
         assert!(notice.text.ends_with('…'));
