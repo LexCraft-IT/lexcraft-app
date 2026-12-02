@@ -11,7 +11,7 @@ publish = false
 tauri-build = { version = "=2.7.6", features = [] }
 
 [dependencies]
-tauri = { version = "=2.12.7", features = [] }
+tauri = { version = "=2.12.7", features = ["tray-icon"] }
 getrandom = "=0.4.3"
 keyring-core = "=1.0.1"
 tauri-plugin-single-instance = "=2.5.5"
