@@ -105,11 +105,19 @@ try {
   check('the window reaches the local server on 127.0.0.1', true, url);
   const origin = new URL(url).origin;
 
-  const text = await until('the signed-in page', async () => {
-    const body = await run('return document.body ? document.body.innerText : ""');
-    return body.includes('profilo-locale') ? body : null;
-  }, 60);
-  check('the web is signed in as the local profile, without a sign-in form', text.includes('profilo-locale') && !/Accedi\s*\n.*Password/s.test(text));
+  // Signed in: the page itself, with its cookie, is the local profile, and it is not the sign-in page. The name is
+  // not always on screen (a collapsed menu), so the page asks the server, as the web does at load.
+  const signedIn = await until('the signed-in page', async () => {
+    const state = await runAsync(`
+      const done = arguments[arguments.length - 1];
+      fetch('/api/auth/me').then(async (r) => done({ status: r.status, me: r.ok ? (await r.json()).username : null, path: location.pathname }))
+        .catch((e) => done({ error: String(e), path: location.pathname }));`);
+    return state.status === 200 && state.me === 'profilo-locale' && state.path !== '/login' ? state : null;
+  }, 60).catch(async (error) => {
+    const page = await run('return location.href + " | " + (document.body ? document.body.innerText.slice(0, 300) : "")').catch(() => '?');
+    throw new Error(`${error.message}; the page: ${page}`);
+  });
+  check('the web is signed in as the local profile, without a sign-in form', signedIn.me === 'profilo-locale', JSON.stringify(signedIn));
 
   const write = await runAsync(`
     const done = arguments[arguments.length - 1];
