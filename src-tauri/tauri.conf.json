@@ -39,6 +39,7 @@
     "shortDescription": "LexCraft sul computer: il lavoro dell’avvocato in un file cifrato",
     "macOS": {
       "signingIdentity": "-",
+      "entitlements": "Entitlements.plist",
       "minimumSystemVersion": "12.0"
     },
     "windows": {
