@@ -2,6 +2,7 @@
 // encrypted file and shows lexcraft-web in its window (docs/plans/m2-shell.md).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod folders;
 mod key;
 mod notify;
 mod sidecar;
@@ -13,6 +14,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -21,6 +23,7 @@ const AUTOSTART_ARG: &str = "--autostart";
 const AUTOSTART_MENU_ID: &str = "autostart";
 const QUIT_MENU_ID: &str = "quit";
 const SHOW_MENU_ID: &str = "show";
+const FOLDER_MENU_ID: &str = "practice-folder";
 
 /// The running server.
 #[derive(Default)]
@@ -35,6 +38,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_window(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
         // G-658: closing the window only hides it; the app keeps running for the alerts. «Esci» quits.
         .on_window_event(|window, event| {
@@ -107,9 +111,10 @@ fn setup_autostart(handle: &AppHandle) {
     let enabled = launcher.is_enabled().unwrap_or(false);
     let menu = Menu::default(handle).and_then(|menu| {
         let item = CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", true, enabled, None::<&str>)?;
+        let folder = MenuItem::with_id(handle, FOLDER_MENU_ID, "Cartella delle pratiche…", true, None::<&str>)?;
         let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
         let separator = PredefinedMenuItem::separator(handle)?;
-        let settings = Submenu::with_items(handle, "Impostazioni", true, &[&item, &separator, &quit])?;
+        let settings = Submenu::with_items(handle, "Impostazioni", true, &[&item, &folder, &separator, &quit])?;
         menu.append(&settings)?;
         Ok(menu)
     });
@@ -123,6 +128,18 @@ fn setup_autostart(handle: &AppHandle) {
             let _ = if launcher.is_enabled().unwrap_or(false) { launcher.disable() } else { launcher.enable() };
         }
         SHOW_MENU_ID => show_window(app),
+        FOLDER_MENU_ID => {
+            // The dialogs block: off the main thread.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if choose_folder(&app, false).is_some() {
+                    app.dialog()
+                        .message("La nuova cartella delle pratiche vale dal prossimo avvio di LexCraft.")
+                        .title("LexCraft")
+                        .blocking_show();
+                }
+            });
+        }
         // The server stops at RunEvent::Exit.
         QUIT_MENU_ID => app.exit(0),
         _ => {}
@@ -152,6 +169,41 @@ fn setup_tray(handle: &AppHandle) {
             }
         })
         .build(handle);
+}
+
+/// Asks where the practices' folder goes (default Documents/LexCraft), shows the warning with the disk's encryption,
+/// and keeps the choice. None when the lawyer does not choose (then folders stay off, and the next start asks again).
+fn choose_folder(handle: &AppHandle, first_start: bool) -> Option<PathBuf> {
+    let config = handle.path().app_config_dir().ok()?;
+    let documents = handle.path().document_dir().ok()?;
+    let default = documents.join("LexCraft");
+    let use_default = first_start
+        && handle
+            .dialog()
+            .message(format!(
+                "LexCraft può tenere i file di ogni pratica in cartelle sul computer.\n\nDove vuoi tenerle?\n{}",
+                default.display()
+            ))
+            .title("Cartella delle pratiche")
+            .buttons(MessageDialogButtons::OkCancelCustom("Usa Documenti/LexCraft".into(), "Scegli un'altra cartella".into()))
+            .blocking_show();
+    let folder = if use_default {
+        default
+    } else {
+        match handle.dialog().file().set_directory(&documents).set_title("Cartella delle pratiche").blocking_pick_folder()? {
+            FilePath::Path(path) => path,
+            FilePath::Url(url) => url.to_file_path().ok()?,
+        }
+    };
+    std::fs::create_dir_all(&folder).ok()?;
+    handle
+        .dialog()
+        .message(folders::warning(&folder, folders::disk_encryption(&folder)))
+        .title("La cartella delle pratiche non è cifrata")
+        .kind(MessageDialogKind::Warning)
+        .blocking_show();
+    folders::save(&config, &folder).ok()?;
+    Some(folder)
 }
 
 /// Allowed in the window, opened in the system browser, or refused (src/window.rs).
@@ -200,7 +252,9 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         Err(error) => return Err(fail(error.to_string())),
     };
     let launch = key::launch_secret().map_err(|e| fail(e.to_string()))?;
-    let paths = sidecar::Paths { node: node_path(), main: resource(handle, "server/main.cjs")?, web: resource(handle, "web")?, data, log: log.clone() };
+    // G-629: the practices' folder, asked at first start; without it, folders stay off.
+    let folder = handle.path().app_config_dir().ok().and_then(|dir| folders::load(&dir)).or_else(|| choose_folder(handle, true));
+    let paths = sidecar::Paths { node: node_path(), main: resource(handle, "server/main.cjs")?, web: resource(handle, "web")?, data, log: log.clone(), folder };
     let notices = handle.clone();
     let on_notice = move |notice: notify::Notice| {
         let _ = notices.notification().builder().title("LexCraft").body(notice.text).show();
