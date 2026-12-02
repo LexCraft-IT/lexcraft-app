@@ -28,6 +28,8 @@ pub struct Paths {
     pub web: PathBuf,
     pub data: PathBuf,
     pub log: PathBuf,
+    /// The practices' folder (G-629); without it the server keeps folders off.
+    pub folder: Option<PathBuf>,
 }
 
 /// A running server, stopped when dropped.
@@ -82,6 +84,7 @@ pub fn start(
         .env("LEXCRAFT_DATA_DIR", &paths.data)
         .env("LEXCRAFT_WEB_DIR", &paths.web)
         .env("LEXCRAFT_PORT", PREFERRED_PORT.to_string())
+        .envs(paths.folder.iter().map(|folder| ("LEXCRAFT_FOLDER_DIR", folder.as_os_str())))
         .current_dir(&paths.data)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -214,6 +217,7 @@ mod tests {
             web: root.join("resources/web"),
             data: work.join("data"),
             log: work.join("server.log"),
+            folder: None,
         };
         let key = crate::key::new_key().unwrap();
 
