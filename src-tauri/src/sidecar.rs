@@ -38,6 +38,7 @@ pub struct Server {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // the fields are read through Debug, into the log
 pub enum StartError {
     Io(std::io::Error),
     /// The server ended before READY; its last lines of stderr (it logs no secret).

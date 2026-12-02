@@ -4,15 +4,20 @@
 
 mod key;
 mod sidecar;
+mod window;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use tauri::{AppHandle, Manager, RunEvent};
+use std::sync::{Arc, Mutex};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_opener::OpenerExt;
 
-/// The running server and the launch secret the window's exchange will use (task 5).
+/// The running server.
 #[derive(Default)]
-#[allow(dead_code)] // the launch secret is read by the window's exchange, task 5
-struct Running(Mutex<Option<(sidecar::Server, String)>>);
+struct Running(Mutex<Option<sidecar::Server>>);
+
+/// The server's port once READY: the only origin, beside the starting page, the window may show.
+type ServerPort = Arc<Mutex<Option<u16>>>;
 
 fn main() {
     let app = tauri::Builder::default()
@@ -23,12 +28,27 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(tauri_plugin_opener::init())
         .manage(Running::default())
         .setup(|app| {
+            let port: ServerPort = Arc::default();
+            let (on_nav, on_new) = (app.handle().clone(), app.handle().clone());
+            let (nav_port, new_port) = (Arc::clone(&port), Arc::clone(&port));
+            // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("LexCraft")
+                .inner_size(1280.0, 820.0)
+                .min_inner_size(900.0, 600.0)
+                .on_navigation(move |url| route(&on_nav, url, *nav_port.lock().unwrap()))
+                .on_new_window(move |url, _| {
+                    route(&on_new, &url, *new_port.lock().unwrap());
+                    NewWindowResponse::Deny
+                })
+                .build()?;
             let handle = app.handle().clone();
             // Off the main thread: the keychain may ask, and the server takes a moment to be READY.
-            std::thread::spawn(move || match start(&handle) {
-                Ok(running) => *handle.state::<Running>().0.lock().unwrap() = Some(running),
+            std::thread::spawn(move || match start(&handle, &port) {
+                Ok(server) => *handle.state::<Running>().0.lock().unwrap() = Some(server),
                 Err(message) => show_on_start_page(&handle, &message),
             });
             Ok(())
@@ -37,15 +57,31 @@ fn main() {
         .expect("LexCraft could not start");
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
-            if let Some((server, _)) = handle.state::<Running>().0.lock().unwrap().take() {
+            if let Some(server) = handle.state::<Running>().0.lock().unwrap().take() {
                 server.stop();
             }
         }
     });
 }
 
-/// The key, a launch secret, and the server READY on the app's local data folder.
-fn start(handle: &AppHandle) -> Result<(sidecar::Server, String), String> {
+/// Allowed in the window, opened in the system browser, or refused (src/window.rs).
+fn route(handle: &AppHandle, url: &Url, port: Option<u16>) -> bool {
+    let decision = window::decide(url, port);
+    if cfg!(debug_assertions) {
+        eprintln!("[lexcraft] navigation {} {decision:?}", url.origin().ascii_serialization());
+    }
+    match decision {
+        window::Decision::Allow => true,
+        window::Decision::External => {
+            let _ = handle.opener().open_url(url.as_str(), None::<&str>);
+            false
+        }
+        window::Decision::Deny => false,
+    }
+}
+
+/// The key, a launch secret, the server READY on the app's local data folder, then the window on its page.
+fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, String> {
     let log_dir = handle.path().app_log_dir().map_err(|e| e.to_string())?;
     let log = log_dir.join("server.log");
     let fail = |detail: String| {
@@ -53,9 +89,19 @@ fn start(handle: &AppHandle) -> Result<(sidecar::Server, String), String> {
         format!("LexCraft non è riuscito ad avviarsi. Il registro è in {}.", log.display())
     };
     // The local folder, never the roaming one on Windows: a SQLite file must not roam with a profile.
-    let data = handle.path().app_local_data_dir().map_err(|e| fail(e.to_string()))?;
+    let mut data = handle.path().app_local_data_dir().map_err(|e| fail(e.to_string()))?;
+    let mut service = key::SERVICE.to_owned();
+    // A development build may run on a data folder and a keychain item of its own; a release build never reads these.
+    if cfg!(debug_assertions) {
+        if let Some(dir) = std::env::var_os("LEXCRAFT_DATA_DIR") {
+            data = PathBuf::from(dir);
+        }
+        if let Ok(name) = std::env::var("LEXCRAFT_KEY_SERVICE") {
+            service = name;
+        }
+    }
     key::use_system_store().map_err(|e| fail(e.to_string()))?;
-    let entry = key::key_entry(key::SERVICE).map_err(|e| fail(e.to_string()))?;
+    let entry = key::key_entry(&service).map_err(|e| fail(e.to_string()))?;
     let key = match key::database_key(&entry, data.join("lexcraft.db").exists()) {
         Ok(key) => key,
         Err(key::KeyError::MissingForExistingData) => {
@@ -65,14 +111,22 @@ fn start(handle: &AppHandle) -> Result<(sidecar::Server, String), String> {
     };
     let launch = key::launch_secret().map_err(|e| fail(e.to_string()))?;
     let paths = sidecar::Paths { node: node_path(), main: resource(handle, "server/main.cjs")?, web: resource(handle, "web")?, data, log: log.clone() };
-    match sidecar::start(&paths, &key, &launch) {
-        Ok(server) => Ok((server, launch)),
+    let server = match sidecar::start(&paths, &key, &launch) {
+        Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
-            Err("LexCraft è già aperto su questo computer.".into())
+            return Err("LexCraft è già aperto su questo computer.".into())
         }
-        Err(sidecar::StartError::Exited { code, stderr }) => Err(fail(format!("the server exited ({code:?}) before READY: {stderr}"))),
-        Err(error) => Err(fail(format!("{error:?}"))),
+        Err(sidecar::StartError::Exited { code, stderr }) => return Err(fail(format!("the server exited ({code:?}) before READY: {stderr}"))),
+        Err(error) => return Err(fail(format!("{error:?}"))),
+    };
+    let window = handle.get_webview_window("main").ok_or_else(|| fail("no main window".into()))?;
+    for (name, value) in window::exchange(server.port, &launch).map_err(fail)? {
+        window.set_cookie(window::window_cookie(name, value)).map_err(|e| fail(e.to_string()))?;
     }
+    *port.lock().unwrap() = Some(server.port);
+    let page = Url::parse(&format!("http://127.0.0.1:{}/", server.port)).map_err(|e| fail(e.to_string()))?;
+    window.navigate(page).map_err(|e| fail(e.to_string()))?;
+    Ok(server)
 }
 
 /// Node, beside the shell's own executable, where Tauri puts an external binary. A development build may point
