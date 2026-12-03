@@ -14,8 +14,10 @@ use tauri::Url;
 
 /// What the app registers itself as (RFC 7591): the core tells the desktop app from any other client by this.
 pub const SOFTWARE_ID: &str = "it.lexcraft.app";
-/// The one scope of the desktop app: reading the public sources.
-pub const SCOPE: &str = "sources:read";
+/// What the desktop app asks for (G-659): reading the public sources, and the community's glosse read-only
+/// (`community:read`, Guglielmo: «no io voglio le glosse anche nell'app»). The core gives the second only beside the
+/// first, and only on three GET routes; nothing is ever written with them.
+pub const SCOPE: &str = "sources:read community:read";
 /// How long the loopback listener waits for the browser to come back.
 pub const LISTEN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -692,7 +694,7 @@ pub(crate) mod tests {
         assert_eq!(
             url,
             "https://example.org/oauth/authorize?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Fcallback\
-             &code_challenge=CHAL&code_challenge_method=S256&scope=sources%3Aread&state=ST_ATE&resource=https%3A%2F%2Fexample.org%2Fsources"
+             &code_challenge=CHAL&code_challenge_method=S256&scope=sources%3Aread+community%3Aread&state=ST_ATE&resource=https%3A%2F%2Fexample.org%2Fsources"
         );
     }
 
@@ -1022,7 +1024,7 @@ pub(crate) mod tests {
             let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).map(|(_, v)| v.into_owned()).unwrap();
             assert_eq!(get("response_type"), "code");
             assert_eq!(get("code_challenge_method"), "S256");
-            assert_eq!(get("scope"), "sources:read");
+            assert_eq!(get("scope"), "sources:read community:read");
             assert_eq!(get("client_id"), "cid");
             assert_eq!(get("resource"), format!("{issuer}/sources"));
             let redirect = Url::parse(&get("redirect_uri")).unwrap();
