@@ -62,6 +62,14 @@ jobs:
           path: src-tauri/resources/web
       # rust-toolchain.toml pins the compiler; rustup on the runner installs it.
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      # The code behind the online origin (G-659) builds and passes on both systems. The origin is a placeholder that is
+      # never reached (the tests use stand-ins on 127.0.0.1); the next steps and the installers build without it.
+      - run: cargo build --locked --manifest-path src-tauri/Cargo.toml
+        env:
+          LEXCRAFT_ONLINE_ORIGIN: https://lexcraft.invalid
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        env:
+          LEXCRAFT_ONLINE_ORIGIN: https://lexcraft.invalid
       # The database key in the runner's own keychain or Credential Manager, an item of the test's own, deleted after.
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored the_system_store_keeps_the_key
       # The shell's own start and stop of that server: READY, one process per folder, stdin closed, the folder again.

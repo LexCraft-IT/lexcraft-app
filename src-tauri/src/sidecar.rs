@@ -3,14 +3,15 @@
 //!
 //! It is spawned from Rust with `std::process`, not through the shell plugin:
 //! - the page gets no permission to spawn anything;
-//! - the shell holds the server's stdin, whose end is the server's signal to stop;
+//! - the shell holds the server's stdin, whose end is the server's signal to stop (and, after the launch line, the way
+//!   the online sign-in hands it the access token: `ServerInput`);
 //! - on Windows no job object ties the server's life to the shell's (spec §10.3): the stdin contract does.
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,13 +31,53 @@ pub struct Paths {
     pub log: PathBuf,
     /// The practices' folder (G-629); without it the server keeps folders off.
     pub folder: Option<PathBuf>,
+    /// LexCraft online's origin (G-659), an https origin the build was given; without it the server never forwards.
+    pub online_origin: Option<String>,
 }
 
 /// A running server, stopped when dropped.
 pub struct Server {
     pub port: u16,
     child: Child,
-    stdin: Option<ChildStdin>,
+    input: ServerInput,
+}
+
+/// The server's stdin, shared: the shell writes lines to it after the launch line, and closing it stops the server.
+/// Cloning gives another way to write, never another way to close: only the server's own `stop` closes it.
+#[derive(Clone)]
+pub struct ServerInput(Arc<Mutex<Option<Box<dyn Write + Send>>>>);
+
+impl ServerInput {
+    pub(crate) fn new(writer: impl Write + Send + 'static) -> Self {
+        ServerInput(Arc::new(Mutex::new(Some(Box::new(writer)))))
+    }
+
+    /// Writes one line (the text without its newline) and flushes. An error when the server has stopped.
+    pub fn send_line(&self, line: &str) -> std::io::Result<()> {
+        debug_assert!(!line.contains('\n'));
+        let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let writer = guard.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the server has stopped"))?;
+        writer.write_all(format!("{line}\n").as_bytes())?;
+        writer.flush()
+    }
+
+    /// Closes it: the server's signal to stop. Waits for a writer for a moment only: a writer blocked on a server that
+    /// reads nothing must not keep the shell from stopping it (the kill that follows frees the writer).
+    fn close(&self, patience: Duration) {
+        let deadline = Instant::now() + patience;
+        loop {
+            match self.0.try_lock() {
+                Ok(mut guard) => return drop(guard.take()),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return drop(poisoned.into_inner().take()),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -67,17 +108,48 @@ pub fn launch_line(key: &str, launch: &str) -> String {
     format!("key={key} launch={launch}\n")
 }
 
-/// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`.
-pub fn start(
-    paths: &Paths,
-    key: &str,
-    launch: &str,
-    on_notice: impl Fn(crate::notify::Notice) + Send + 'static,
-) -> Result<Server, StartError> {
-    std::fs::create_dir_all(&paths.data)?;
-    if let Some(dir) = paths.log.parent() {
-        std::fs::create_dir_all(dir)?;
+/// Why the server asks for an access token (`LEXCRAFT_ACCESS_NEEDED reason=…`, G-659).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessReason {
+    /// It holds none.
+    Missing,
+    /// The one it holds is past its time.
+    Expired,
+    /// LexCraft online answered 401 to a forwarded request.
+    Refused,
+}
+
+/// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused>`, or None for any other line.
+pub fn parse_access_needed(line: &str) -> Option<AccessReason> {
+    match line.strip_suffix('\r').unwrap_or(line).strip_prefix("LEXCRAFT_ACCESS_NEEDED reason=")? {
+        "missing" => Some(AccessReason::Missing),
+        "expired" => Some(AccessReason::Expired),
+        "refused" => Some(AccessReason::Refused),
+        _ => None,
     }
+}
+
+/// The longest access token the server reads (base64url).
+const MAX_ACCESS_TOKEN: usize = 512;
+
+/// `access=<token> expires=<unix seconds>`: the current access token, as the server reads it. None for a token that
+/// is not base64url or is too long: the server would ignore the line, so it is never sent.
+pub fn access_line(token: &str, expires: u64) -> Option<String> {
+    let valid = !token.is_empty() && token.len() <= MAX_ACCESS_TOKEN && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    valid.then(|| format!("access={token} expires={expires}"))
+}
+
+/// `access=`: signed out, the server forgets the token at once.
+pub const SIGNED_OUT_LINE: &str = "access=";
+
+/// The environment variables that weaken Node's TLS or reroute its traffic. The server talks to LexCraft online with
+/// the lawyer's access token: if the environment this shell was started from turned certificate checks off, added a
+/// certificate authority or a proxy, that token could be read on the way. They are removed from the server's
+/// environment, on every platform (G-659, contract section 6).
+pub const NODE_TLS_VARIABLES: [&str; 4] = ["NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "NODE_OPTIONS", "NODE_USE_ENV_PROXY"];
+
+/// The command that runs the server, with its environment: what it needs, and nothing that weakens its TLS.
+fn server_command(paths: &Paths) -> Command {
     let mut command = Command::new(&paths.node);
     command
         .arg(&paths.main)
@@ -89,6 +161,33 @@ pub fn start(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for name in NODE_TLS_VARIABLES {
+        command.env_remove(name);
+    }
+    // The server forwards to LexCraft online only where the build says so: a variable of the same name in the
+    // environment this shell was started from never turns that on.
+    match &paths.online_origin {
+        Some(origin) => command.env("LEXCRAFT_ONLINE_ORIGIN", origin),
+        None => command.env_remove("LEXCRAFT_ONLINE_ORIGIN"),
+    };
+    command
+}
+
+/// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`, and its asks for
+/// an access token (`LEXCRAFT_ACCESS_NEEDED`) to `on_needed`; both run on the thread that reads its stdout, so they
+/// must not block.
+pub fn start(
+    paths: &Paths,
+    key: &str,
+    launch: &str,
+    on_notice: impl Fn(crate::notify::Notice) + Send + 'static,
+    on_needed: impl Fn(AccessReason) + Send + 'static,
+) -> Result<Server, StartError> {
+    std::fs::create_dir_all(&paths.data)?;
+    if let Some(dir) = paths.log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut command = server_command(paths);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -99,6 +198,7 @@ pub fn start(
     let mut stdin = child.stdin.take().expect("piped stdin");
     stdin.write_all(launch_line(key, launch).as_bytes())?;
     stdin.flush()?;
+    let input = ServerInput::new(stdin);
 
     // stderr to the log for the server's whole life, its last lines kept for an error message.
     let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
@@ -124,6 +224,8 @@ pub fn start(
                 let _ = ready.send(port);
             } else if let Some(notice) = crate::notify::parse_notify(&line) {
                 on_notice(notice);
+            } else if let Some(reason) = parse_access_needed(&line) {
+                on_needed(reason);
             }
         }
     });
@@ -135,7 +237,7 @@ pub fn start(
     };
     loop {
         match port.recv_timeout(Duration::from_millis(100)) {
-            Ok(port) => return Ok(Server { port, child, stdin: Some(stdin) }),
+            Ok(port) => return Ok(Server { port, child, input }),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(status) = child.try_wait()? {
                     return Err(StartError::Exited { code: status.code(), stderr: tail_text(&tail) });
@@ -155,13 +257,18 @@ pub fn start(
 }
 
 impl Server {
+    /// The way to write lines to the server's stdin (the access token); it does not close it.
+    pub fn input(&self) -> ServerInput {
+        self.input.clone()
+    }
+
     /// Closes the server's stdin, its signal to stop, and waits up to 3 s; past that, kills it. Its exit code.
     pub fn stop(mut self) -> Option<i32> {
         self.shutdown()
     }
 
     fn shutdown(&mut self) -> Option<i32> {
-        drop(self.stdin.take());
+        self.input.close(STOP_GRACE / 3);
         let deadline = Instant::now() + STOP_GRACE;
         loop {
             match self.child.try_wait() {
@@ -178,7 +285,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if self.stdin.is_some() {
+        if self.input.is_open() {
             self.shutdown();
         }
     }
@@ -198,9 +305,119 @@ mod tests {
         assert_eq!(parse_ready("[lexcraft] LEXCRAFT_READY port=47310 ready_ms=5"), None);
     }
 
+    fn test_paths(online_origin: Option<&str>) -> Paths {
+        Paths {
+            node: "node".into(),
+            main: "main.cjs".into(),
+            web: "web".into(),
+            data: ".".into(),
+            log: "server.log".into(),
+            folder: None,
+            online_origin: online_origin.map(str::to_owned),
+        }
+    }
+
+    /// What the command does to the child's environment: Some(value) set, None removed (not mentioned: absent).
+    fn env_of(command: &Command, name: &str) -> Option<Option<String>> {
+        command.get_envs().find(|(key, _)| *key == name).map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn the_servers_environment_never_weakens_its_tls() {
+        // The list is exactly the contract's (section 6): a change here is a change of the contract.
+        assert_eq!(NODE_TLS_VARIABLES, ["NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "NODE_OPTIONS", "NODE_USE_ENV_PROXY"]);
+        for origin in [None, Some("https://example.org")] {
+            let command = server_command(&test_paths(origin));
+            for name in NODE_TLS_VARIABLES {
+                assert_eq!(env_of(&command, name), Some(None), "{name} must be removed from the server's environment");
+            }
+        }
+    }
+
+    #[test]
+    fn the_online_origin_is_given_only_by_the_build() {
+        assert_eq!(env_of(&server_command(&test_paths(None)), "LEXCRAFT_ONLINE_ORIGIN"), Some(None));
+        assert_eq!(
+            env_of(&server_command(&test_paths(Some("https://example.org"))), "LEXCRAFT_ONLINE_ORIGIN"),
+            Some(Some("https://example.org".to_owned()))
+        );
+    }
+
     #[test]
     fn the_launch_line_is_one_line() {
         assert_eq!(launch_line("ab", "cd"), "key=ab launch=cd\n");
+    }
+
+    #[test]
+    fn reads_only_the_access_needed_line() {
+        assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=missing"), Some(AccessReason::Missing));
+        assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=expired"), Some(AccessReason::Expired));
+        assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=refused\r"), Some(AccessReason::Refused));
+        for line in [
+            "LEXCRAFT_ACCESS_NEEDED",
+            "LEXCRAFT_ACCESS_NEEDED reason=",
+            "LEXCRAFT_ACCESS_NEEDED reason=other",
+            "LEXCRAFT_ACCESS_NEEDED reason=missing ",
+            "LEXCRAFT_ACCESS_NEEDED reason=missing extra",
+            "LEXCRAFT_ACCESS_NEEDED reason=Missing",
+            "LEXCRAFT_ACCESS_NEEDED  reason=missing",
+            " LEXCRAFT_ACCESS_NEEDED reason=missing",
+            "[lexcraft] LEXCRAFT_ACCESS_NEEDED reason=missing",
+            "lexcraft_access_needed reason=missing",
+            "LEXCRAFT_ACCESS_NEEDED reason=missing\n",
+        ] {
+            assert_eq!(parse_access_needed(line), None, "{line:?}");
+        }
+    }
+
+    /// The very lines the core's server reads (contract G-659, section 2): base64url token of at most 512 characters.
+    #[test]
+    fn the_access_line_is_the_one_the_server_reads() {
+        assert_eq!(access_line("abc-DEF_123", 1_800_000_000).as_deref(), Some("access=abc-DEF_123 expires=1800000000"));
+        assert_eq!(access_line(&"a".repeat(512), 1).map(|line| line.len()), Some("access= expires=1".len() + 512));
+        assert_eq!(access_line(&"a".repeat(513), 1), None);
+        for token in ["", "a b", "a=b", "a+b", "a/b", "a\nb", "tökén", "a.b"] {
+            assert_eq!(access_line(token, 1), None, "{token:?}");
+        }
+        assert_eq!(SIGNED_OUT_LINE, "access=");
+    }
+
+    /// A writer the test can read back.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lines_are_written_whole_and_the_input_closes_once() {
+        let sink = Sink::default();
+        let input = ServerInput::new(sink.clone());
+        let other = input.clone();
+        input.send_line("access=a expires=1").unwrap();
+        other.send_line(SIGNED_OUT_LINE).unwrap();
+        assert_eq!(String::from_utf8(sink.0.lock().unwrap().clone()).unwrap(), "access=a expires=1\naccess=\n");
+        assert!(input.is_open());
+        input.close(Duration::from_millis(50));
+        assert!(!other.is_open());
+        assert_eq!(other.send_line("access=b expires=2").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_ever_for_a_blocked_writer() {
+        let input = ServerInput::new(Sink::default());
+        let guard = input.0.lock().unwrap();
+        let t0 = Instant::now();
+        input.close(Duration::from_millis(60));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        drop(guard);
+        assert!(input.is_open(), "not closed: the caller kills the server instead");
     }
 
     /// The real server, as task 2 builds it: CI runs this after `scripts/build-resources.mjs` and
@@ -218,13 +435,14 @@ mod tests {
             data: work.join("data"),
             log: work.join("server.log"),
             folder: None,
+            online_origin: None,
         };
         let key = crate::key::new_key().unwrap();
 
-        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| ()).expect("READY");
+        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| ()).expect("READY");
         assert!(first.port >= PREFERRED_PORT);
         // A second process on the same folder is refused, with the server's own words.
-        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| ()) {
+        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| ()) {
             Err(StartError::Exited { stderr, .. }) => assert!(stderr.contains("another LexCraft process"), "{stderr}"),
             Err(other) => panic!("unexpected: {other:?}"),
             Ok(_) => panic!("a second server started on the same folder"),
@@ -234,7 +452,7 @@ mod tests {
         assert_eq!(first.stop(), Some(0));
         assert!(t0.elapsed() < STOP_GRACE);
         // The folder opens again, with the same key.
-        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| ()).expect("READY again");
+        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| ()).expect("READY again");
         drop(again);
         let _ = std::fs::remove_dir_all(&work);
     }
