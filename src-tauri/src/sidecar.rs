@@ -138,9 +138,10 @@ const MAX_ACCESS_TOKEN: usize = 512;
 
 /// What a token without a `scope` in its reply is taken to grant (contract G-659, section 7.4).
 pub const DEFAULT_SCOPE: &str = "sources:read";
-/// The longest scope the server reads, and the most it takes on one line.
-pub const MAX_SCOPE_LEN: usize = 64;
-pub const MAX_SCOPES: usize = 16;
+/// The longest scope the server reads, and the most it takes on one line (contract section 7.1: the core reads
+/// `[a-z:]{1,40}(,[a-z:]{1,40}){0,7}` and drops the whole line for more).
+pub const MAX_SCOPE_LEN: usize = 40;
+pub const MAX_SCOPES: usize = 8;
 
 /// A scope as the server reads it: `[a-z:]+`.
 pub fn is_scope(text: &str) -> bool {
@@ -434,12 +435,15 @@ mod tests {
             assert_eq!(access_line(token, 1, &[]), None, "{token:?}");
         }
         // A scope the server would not read is never sent, and nothing is smuggled into the line through one.
-        for scope in ["", "Sources:read", "sources read", "sources:read,x", "a\nb", "a=b", "sources:read\r", "è", "sources_read", &"a".repeat(65)] {
+        for scope in ["", "Sources:read", "sources read", "sources:read,x", "a\nb", "a=b", "sources:read\r", "è", "sources_read", &"a".repeat(41)] {
             assert_eq!(access_line("abc", 1, &scopes(&["sources:read", scope])), None, "{scope:?}");
         }
-        let many: Vec<String> = (0..17).map(|_| "a".to_owned()).collect();
+        // At most 8 scopes of at most 40 characters: past that the core would drop the whole line.
+        let many: Vec<String> = (0..9).map(|n| format!("a{}", ":".repeat(n))).collect();
         assert_eq!(access_line("abc", 1, &many), None);
-        assert!(access_line("abc", 1, &many[..16]).is_some());
+        assert!(access_line("abc", 1, &many[..8]).is_some());
+        assert!(access_line("abc", 1, &[ "a".repeat(40) ]).is_some());
+        assert_eq!(access_line("abc", 1, &[ "a".repeat(41) ]), None);
         assert_eq!(SIGNED_OUT_LINE, "access=");
     }
 

@@ -435,8 +435,32 @@ fn read_head(stream: &mut TcpStream, until: Instant, cancelled: &dyn Fn() -> boo
     (head.contains(&b'\n')).then(|| String::from_utf8_lossy(&head).into_owned())
 }
 
-/// One connection: Some(result) when it was the callback (the first one decides, once), None for anything else.
-fn handle(mut stream: TcpStream, state: &str, issuer: &str, until: Instant, cancelled: &dyn Fn() -> bool) -> Option<Result<String, FlowError>> {
+/// A good callback whose answer to the browser is still to come: the page says «Fatto» only once the code has been
+/// exchanged (`answer`), never before. Dropped unanswered, the browser's connection closes.
+#[derive(Debug)]
+pub struct Pending {
+    code: String,
+    stream: TcpStream,
+}
+
+impl Pending {
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Answers the browser: «Fatto» if the exchange gave tokens, else «Accesso non riuscito» with the plain `reason`
+    /// (fixed words, never what the request or LexCraft said).
+    pub fn answer(self, outcome: Result<(), &str>) {
+        match outcome {
+            Ok(()) => respond(self.stream, "200 OK", &done_page()),
+            Err(reason) => respond(self.stream, "400 Bad Request", &failed_page(reason)),
+        }
+    }
+}
+
+/// One connection: Some(result) when it was the callback (the first one decides, once), None for anything else. A
+/// callback that is refused is answered here; a good one is answered by the caller, after the exchange.
+fn handle(mut stream: TcpStream, state: &str, issuer: &str, until: Instant, cancelled: &dyn Fn() -> bool) -> Option<Result<Pending, FlowError>> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let head = read_head(&mut stream, until, cancelled)?;
@@ -446,22 +470,27 @@ fn handle(mut stream: TcpStream, state: &str, issuer: &str, until: Instant, canc
         Incoming::WrongMethod => respond(stream, "405 Method Not Allowed", &stray_page("Richiesta non valida.")),
         Incoming::Malformed => respond(stream, "400 Bad Request", &stray_page("Richiesta non valida.")),
         Incoming::Callback(query) => {
-            let result = check_callback(query.as_ref(), state, issuer);
-            match &result {
-                Ok(_) => respond(stream, "200 OK", &done_page()),
-                Err(FlowError::Declined(_)) => respond(stream, "200 OK", &failed_page("L'accesso è stato annullato o rifiutato.")),
-                Err(_) => respond(stream, "400 Bad Request", &failed_page("La risposta non era quella attesa: non è stato salvato nulla.")),
-            }
-            return Some(result);
+            return Some(match check_callback(query.as_ref(), state, issuer) {
+                Ok(code) => Ok(Pending { code, stream }),
+                Err(error) => {
+                    match &error {
+                        FlowError::Declined(_) => respond(stream, "200 OK", &failed_page("L'accesso è stato annullato o rifiutato.")),
+                        _ => respond(stream, "400 Bad Request", &failed_page("La risposta non era quella attesa: non è stato salvato nulla.")),
+                    }
+                    Err(error)
+                }
+            });
         }
     }
     None
 }
 
-/// Waits for `GET /callback` on the listener, up to `deadline`, and returns its code. The first callback decides: its
-/// `state` and `iss` are checked, LexCraft's own final page answers the browser, and the listener is done. Other requests (a
-/// favicon, a stray program) get an error page and do not end the wait. `cancelled` is asked every 50 ms.
-pub fn wait_for_callback(listener: &TcpListener, state: &str, issuer: &str, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<String, FlowError> {
+/// Waits for `GET /callback` on the listener, up to `deadline`, and returns its code with the browser's connection
+/// still open. The first callback decides: its `state` and `iss` are checked, and a refused one is answered at once
+/// with LexCraft's own error page; a good one is answered by the caller (`Pending::answer`) when the code's exchange
+/// is over. Other requests (a favicon, a stray program) get an error page and do not end the wait. `cancelled` is
+/// asked every 50 ms.
+pub fn wait_for_callback(listener: &TcpListener, state: &str, issuer: &str, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Pending, FlowError> {
     wait_for_callback_within(listener, state, issuer, deadline, cancelled, CONNECTION_TIME)
 }
 
@@ -473,7 +502,7 @@ fn wait_for_callback_within(
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
     connection_time: Duration,
-) -> Result<String, FlowError> {
+) -> Result<Pending, FlowError> {
     listener.set_nonblocking(true).map_err(|e| FlowError::Failed(e.to_string()))?;
     loop {
         if cancelled() {
@@ -652,9 +681,18 @@ pub fn sign_in(
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     let url = authorize_url(endpoints, client_id, &redirect_uri, &pkce_challenge(&verifier), &state).map_err(FlowError::Failed)?;
     open(&url).map_err(|e| FlowError::Failed(format!("the browser: {e}")))?;
-    let code = wait_for_callback(&listener, &state, &endpoints.issuer, Instant::now() + timeout, cancelled)?;
+    let pending = wait_for_callback(&listener, &state, &endpoints.issuer, Instant::now() + timeout, cancelled)?;
+    // One callback only: nothing else is accepted from here on, while the browser waits for its answer.
     drop(listener);
-    exchange_code(agent, endpoints, client_id, &code, &verifier, &redirect_uri).map_err(|error| match error {
+    let tokens = exchange_code(agent, endpoints, client_id, pending.code(), &verifier, &redirect_uri);
+    // The browser is told «Fatto» only now that the sign-in is done, and what went wrong in plain, fixed words. It
+    // waited at most the token endpoint's timeout.
+    pending.answer(match &tokens {
+        Ok(_) => Ok(()),
+        Err(TokenError::Transient(_)) => Err("Non riesco a raggiungere LexCraft online."),
+        Err(_) => Err("LexCraft non ha accettato l'accesso."),
+    });
+    tokens.map_err(|error| match error {
         TokenError::Invalid => FlowError::Rejected("invalid_grant".into()),
         TokenError::InvalidClient => FlowError::Rejected("invalid_client".into()),
         TokenError::Transient(why) => FlowError::Failed(why),
@@ -903,7 +941,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_listener_answers_a_good_callback_once_and_returns_its_code() {
+    fn the_listener_returns_a_good_callbacks_code_and_answers_when_told() {
         let (listener, port) = listener();
         let client = std::thread::spawn(move || {
             // Strays first: they get a page and do not end the wait.
@@ -913,8 +951,12 @@ pub(crate) mod tests {
             assert!(post.starts_with("HTTP/1.1 405"), "{post}");
             browser(port, "GET /callback?code=the-code&state=S&iss=https%3A%2F%2Fexample.org HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         });
-        let code = wait_for_callback(&listener, "S", "https://example.org", soon(), &|| false).unwrap();
-        assert_eq!(code, "the-code");
+        let pending = wait_for_callback(&listener, "S", "https://example.org", soon(), &|| false).unwrap();
+        assert_eq!(pending.code(), "the-code");
+        // The browser waits: nothing has been said to it yet.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!client.is_finished());
+        pending.answer(Ok(()));
         let answer = client.join().unwrap();
         assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
         assert!(answer.contains("charset=utf-8"), "{answer}");
@@ -988,7 +1030,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let real = std::thread::spawn(move || browser(port, "GET /callback?code=real&state=S&iss=I HTTP/1.1\r\n\r\n"));
         let t0 = Instant::now();
-        let code = wait_for_callback_within(&listener, "S", "I", soon(), &|| false, Duration::from_millis(500)).unwrap();
+        let code = wait_for_callback_within(&listener, "S", "I", soon(), &|| false, Duration::from_millis(500)).unwrap().code().to_owned();
         assert_eq!(code, "real");
         assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
         real.join().unwrap();
@@ -1022,7 +1064,7 @@ pub(crate) mod tests {
         // A browser's speculative connection that never sends anything, then the real callback.
         let idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let client = std::thread::spawn(move || browser(port, "GET /callback?code=c&state=S&iss=I HTTP/1.1\r\n\r\n"));
-        assert_eq!(wait_for_callback(&listener, "S", "I", soon(), &|| false), Ok("c".into()));
+        assert_eq!(wait_for_callback(&listener, "S", "I", soon(), &|| false).map(|pending| pending.code().to_owned()), Ok("c".into()));
         client.join().unwrap();
         drop(idle);
     }
@@ -1083,7 +1125,9 @@ pub(crate) mod tests {
             let (listener, port) = listener();
             let request = format!("GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             let client = std::thread::spawn(move || browser(port, &request));
-            let _ = wait_for_callback(&listener, "S", "https://example.org", soon(), &|| false);
+            if let Ok(pending) = wait_for_callback(&listener, "S", "https://example.org", soon(), &|| false) {
+                pending.answer(Ok(()));
+            }
             let answer = client.join().unwrap();
             let (head, body) = split(&answer);
             assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{query}: {head}");
@@ -1101,7 +1145,9 @@ pub(crate) mod tests {
             browser(port, "GET /callback?code=c&state=S&iss=I HTTP/1.1\r\n\r\n");
             stray
         });
-        let _ = wait_for_callback(&listener, "S", "I", soon(), &|| false);
+        if let Ok(pending) = wait_for_callback(&listener, "S", "I", soon(), &|| false) {
+            pending.answer(Ok(()));
+        }
         let stray = client.join().unwrap();
         let (head, body) = split(&stray);
         assert!(head.starts_with("HTTP/1.1 404") && head.contains(PAGE_CSP) && body.contains("<svg") && !stray.contains("alert"));
@@ -1252,6 +1298,95 @@ pub(crate) mod tests {
         let url = Url::parse(opened.lock().unwrap().as_ref().unwrap()).unwrap();
         let challenge = url.query_pairs().find(|(k, _)| k == "code_challenge").unwrap().1.into_owned();
         assert_eq!(pkce_challenge(&form_value(body, "code_verifier").unwrap()), challenge);
+    }
+
+    /// The "browser" of a sign-in: follows the authorize address back to the redirect with a good callback, and keeps
+    /// what it was answered, with whether the token endpoint had answered by then.
+    fn returning_browser(
+        issuer: String,
+        answers: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        exchanged: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> impl Fn(&str) -> Result<(), String> {
+        move |url: &str| {
+            let url = Url::parse(url).unwrap();
+            let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).map(|(_, v)| v.into_owned()).unwrap();
+            let port = Url::parse(&get("redirect_uri")).unwrap().port().unwrap();
+            let mut back = Url::parse(&format!("http://127.0.0.1:{port}/callback")).unwrap();
+            back.query_pairs_mut().append_pair("code", "CODE1").append_pair("state", &get("state")).append_pair("iss", &issuer);
+            let request = format!("GET {}?{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n", back.path(), back.query().unwrap());
+            let (answers, exchanged) = (std::sync::Arc::clone(&answers), std::sync::Arc::clone(&exchanged));
+            std::thread::spawn(move || {
+                let answer = browser(port, &request);
+                answers.lock().unwrap().push((answer, exchanged.load(std::sync::atomic::Ordering::SeqCst)));
+            });
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_browser_hears_fatto_only_after_the_exchange_succeeded() {
+        // A token endpoint that takes its time: the browser must still be waiting while it thinks.
+        let token = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = token.local_addr().unwrap().port();
+        let exchanged: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let flag = std::sync::Arc::clone(&exchanged);
+        std::thread::spawn(move || {
+            let (mut stream, _) = token.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            let mut sink = [0u8; 4096];
+            while stream.read(&mut sink).map(|n| n > 0).unwrap_or(false) {}
+            std::thread::sleep(Duration::from_millis(400));
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let reply = r#"{"access_token":"ACC","token_type":"Bearer","expires_in":600,"refresh_token":"REF"}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let answers: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
+        let open = returning_browser(base.clone(), std::sync::Arc::clone(&answers), std::sync::Arc::clone(&exchanged));
+        let tokens = sign_in(&agent(&Origin::loopback(port)), &endpoints(&base), "cid", &open, Duration::from_secs(10), &|| false).unwrap();
+        assert_eq!(tokens.access, "ACC");
+        wait_until_answered(&answers);
+        let answers = answers.lock().unwrap();
+        assert_eq!(answers.len(), 1);
+        let (page, after_exchange) = &answers[0];
+        assert!(*after_exchange, "the browser was answered before the token endpoint was");
+        assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("<title>Fatto</title>"), "{page}");
+        assert!(page.contains("window.close()") && page.contains(PAGE_CSP), "{page}");
+        assert!(!page.contains("CODE1") && !page.contains("ACC"), "nothing of the code or the tokens is shown");
+    }
+
+    fn wait_until_answered(answers: &std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while answers.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the browser was never answered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_good_callback_whose_exchange_fails_is_told_so_not_fatto() {
+        for (status, body, reason) in [
+            (400, r#"{"error":"invalid_grant"}"#, "LexCraft non ha accettato l'accesso."),
+            (401, r#"{"error":"invalid_client"}"#, "LexCraft non ha accettato l'accesso."),
+            (400, r#"{"error":"<script>alert(1)</script>"}"#, "LexCraft non ha accettato l'accesso."),
+            (503, "{}", "Non riesco a raggiungere LexCraft online."),
+            // A reply that is a success but not usable (no refresh token) is no sign-in either.
+            (200, r#"{"access_token":"ACC","token_type":"Bearer","expires_in":600}"#, "LexCraft non ha accettato l'accesso."),
+        ] {
+            let stub = Stub::start(vec![("POST", "/oauth/token", status, body.into())]);
+            let base = format!("http://127.0.0.1:{}", stub.port);
+            let answers: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
+            let open = returning_browser(base.clone(), std::sync::Arc::clone(&answers), Default::default());
+            let result = sign_in(&agent(&Origin::loopback(stub.port)), &endpoints(&base), "cid", &open, Duration::from_secs(10), &|| false);
+            assert!(result.is_err(), "{status} {body}");
+            wait_until_answered(&answers);
+            let answers = answers.lock().unwrap();
+            let (page, _) = &answers[0];
+            assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+            assert!(page.contains("<title>Accesso non riuscito</title>") && page.contains(reason) && page.contains("Riprova dall'app."), "{page}");
+            assert!(!page.contains("Fatto") && !page.contains("<script>"), "{status} {body}: {page}");
+            assert!(page.contains(PAGE_CSP) && !page.contains("alert(1)") && !page.contains("invalid_"), "{page}");
+        }
     }
 
     #[test]
