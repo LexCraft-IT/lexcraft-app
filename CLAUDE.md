@@ -44,6 +44,11 @@ npx tauri dev                                          # the window, on this com
   account `online-refresh`), never on disk and never sent to the server; the access token lives in memory and on the
   server's stdin (`access=<token> expires=<unix>`, `access=` to sign out). One worker thread does every refresh:
   refresh tokens rotate and a reused one revokes the grant, so two refreshes at once would sign the lawyer out.
+  The sign-in starts from the page too (G-659, contract section 7): the web's «Collega» makes the local server write
+  `LEXCRAFT_ACCESS_NEEDED reason=user`, and the shell opens the browser at once, with no native dialog (the menu item
+  keeps its dialog); one sign-in at a time, at most one start per 2 s. The browser ends on a LexCraft page (fixed
+  Italian text, nothing of the request reflected, its own CSP) and, when the token arrives, the window comes to the
+  front; the access line carries the token's scopes (`scopes=a,b`, `sources:read` when the reply names none).
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.

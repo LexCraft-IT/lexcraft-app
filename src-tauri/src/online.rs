@@ -29,6 +29,8 @@ const MIN_REFRESH_DELAY: u64 = 30;
 const RETRY_AFTER: u64 = 60;
 /// The sign-in's dialog, when the server asks for it, comes at most this often.
 const PROMPT_EVERY: Duration = Duration::from_secs(120);
+/// The page's «Collega» (`reason=user`) starts a sign-in at most this often.
+const USER_EVERY: Duration = Duration::from_secs(2);
 /// A `refused` answer does not renew again within this time of the last renewal.
 const REFUSED_GAP: Duration = Duration::from_secs(10);
 /// The worker looks at the clock at least this often, so that a computer that slept renews on waking.
@@ -224,6 +226,8 @@ trait Ui: Send + Sync + 'static {
     fn open_browser(&self, url: &str) -> Result<(), String>;
     /// A message the lawyer reads and dismisses.
     fn tell(&self, message: &str);
+    /// The LexCraft window, in front: the sign-in is done and the lawyer is in the browser.
+    fn bring_to_front(&self);
 }
 
 const TITLE: &str = "Accedi a LexCraft online";
@@ -274,6 +278,22 @@ impl Ui for WindowUi {
         use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
         self.0.dialog().message(message).title(TITLE).kind(MessageDialogKind::Warning).blocking_show();
     }
+
+    fn bring_to_front(&self) {
+        crate::show_window(&self.0);
+    }
+}
+
+/// How a sign-in began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// The menu item: the confirmation, always.
+    Menu,
+    /// A search needed the account (`reason=missing`): the confirmation, in its words.
+    Server,
+    /// The lawyer pressed «Collega» in the page, which has already said what leaves the computer (`reason=user`): the
+    /// browser opens at once.
+    User,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -339,19 +359,27 @@ fn refresh_delay(expires_at: u64, now: u64) -> u64 {
     expires_at.saturating_sub(now).saturating_sub(REFRESH_MARGIN).max(MIN_REFRESH_DELAY)
 }
 
+/// The access token in use, when it ends (unix seconds) and what it grants.
+struct Access {
+    token: String,
+    expires: u64,
+    scopes: Vec<String>,
+}
+
 struct Worker {
     core: Arc<Core>,
     ui: Arc<dyn Ui>,
     events: Sender<Event>,
     input: Option<ServerInput>,
-    /// The access token and when it ends (unix seconds).
-    access: Option<(String, u64)>,
+    access: Option<Access>,
     /// A rotated refresh token the keychain refused to keep: used until the app ends, so the grant is not lost.
     unsaved_refresh: Option<String>,
     /// When to renew (unix seconds).
     renew_at: Option<u64>,
     last_refresh: Option<Instant>,
     last_prompt: Option<Instant>,
+    /// The last sign-in the page asked for.
+    last_user: Option<Instant>,
     signing_in: Arc<AtomicBool>,
     /// Bumped by signing out: a sign-in that began earlier is stale and its tokens are dropped.
     epoch: Arc<AtomicU64>,
@@ -369,6 +397,7 @@ impl Worker {
             renew_at: None,
             last_refresh: None,
             last_prompt: None,
+            last_user: None,
             signing_in: Arc::default(),
             epoch: Arc::default(),
         }
@@ -407,7 +436,7 @@ impl Worker {
                     return;
                 }
                 self.last_prompt = Some(Instant::now());
-                self.spawn_sign_in(false);
+                self.spawn_sign_in(Start::Menu);
             }
             Event::SignOut => self.sign_out(),
             Event::Granted(tokens, epoch) => self.granted(tokens, epoch),
@@ -415,6 +444,9 @@ impl Worker {
     }
 
     fn needed(&mut self, reason: AccessReason) {
+        if reason == AccessReason::User {
+            return self.user_sign_in();
+        }
         match reason {
             // The token the server lost or let lapse may be the one held, not yet delivered: send it again.
             AccessReason::Missing | AccessReason::Expired if self.holds_valid_access() => return self.push_access(),
@@ -426,12 +458,25 @@ impl Worker {
             self.refresh();
         } else if !self.signing_in.load(Ordering::SeqCst) && self.last_prompt.is_none_or(|at| at.elapsed() >= PROMPT_EVERY) {
             self.last_prompt = Some(Instant::now());
-            self.spawn_sign_in(true);
+            self.spawn_sign_in(Start::Server);
         }
     }
 
+    /// «Collega» in the page: the lawyer asked, so the browser opens at once, with no confirmation and whether or not a
+    /// token is held (the page also asks to be linked again for a scope the held token lacks). A sign-in already open
+    /// is left alone, and so is a second press within `USER_EVERY` of the last.
+    fn user_sign_in(&mut self) {
+        if self.signing_in.load(Ordering::SeqCst) || self.last_user.is_some_and(|at| at.elapsed() < USER_EVERY) {
+            return;
+        }
+        self.last_user = Some(Instant::now());
+        // The dialog of a search with no token does not follow at once on the heels of the lawyer's own sign-in.
+        self.last_prompt = Some(Instant::now());
+        self.spawn_sign_in(Start::User);
+    }
+
     fn holds_valid_access(&self) -> bool {
-        self.access.as_ref().is_some_and(|(_, expires)| *expires > oauth::now_unix() + 35)
+        self.access.as_ref().is_some_and(|access| access.expires > oauth::now_unix() + 35)
     }
 
     /// The refresh token to use: one the keychain could not keep, or the keychain's.
@@ -454,17 +499,18 @@ impl Worker {
     }
 
     fn push_access(&self) {
-        if let Some((token, expires)) = &self.access {
-            if let Some(line) = access_line(token, *expires) {
-                self.send(&line);
+        if let Some(access) = &self.access {
+            match access_line(&access.token, access.expires, &access.scopes) {
+                Some(line) => self.send(&line),
+                None => eprintln!("[lexcraft] online: the access token cannot be sent to the server"),
             }
         }
     }
 
     /// The access token is in use: remembered, sent, and its renewal planned.
-    fn use_access(&mut self, token: String, expires_at: u64) {
+    fn use_access(&mut self, token: String, expires_at: u64, scopes: Vec<String>) {
         self.renew_at = Some(oauth::now_unix() + refresh_delay(expires_at, oauth::now_unix()));
-        self.access = Some((token, expires_at));
+        self.access = Some(Access { token, expires: expires_at, scopes });
         self.push_access();
     }
 
@@ -500,7 +546,7 @@ impl Worker {
         match oauth::refresh_tokens(&self.core.agent, &endpoints, &client_id, &old) {
             Ok(tokens) => {
                 // The rotated refresh token is kept before the new access token is used.
-                let new = tokens.refresh.unwrap_or(old.clone());
+                let new = tokens.refresh.clone().unwrap_or(old.clone());
                 if new != old || self.unsaved_refresh.is_some() {
                     match self.core.store_refresh(&new) {
                         Ok(()) => self.unsaved_refresh = None,
@@ -510,7 +556,10 @@ impl Worker {
                         }
                     }
                 }
-                self.use_access(tokens.access, tokens.expires_at);
+                // A renewal that names no scope grants what the token renewed already did; a sign-in that names none, the
+                // sources only (contract G-659, section 7.4).
+                let scopes = tokens.granted_scopes(self.access.as_ref().map(|access| access.scopes.as_slice()));
+                self.use_access(tokens.access, tokens.expires_at, scopes);
             }
             Err(TokenError::Invalid) => {
                 let _ = self.forget_grant();
@@ -529,7 +578,7 @@ impl Worker {
         }
     }
 
-    fn spawn_sign_in(&mut self, asked_by_server: bool) {
+    fn spawn_sign_in(&mut self, start: Start) {
         if self.signing_in.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -540,7 +589,7 @@ impl Worker {
         let started = epoch.load(Ordering::SeqCst);
         std::thread::spawn(move || {
             let cancelled = || epoch.load(Ordering::SeqCst) != started;
-            let result = run_sign_in(&core, ui.as_ref(), asked_by_server, keep_client, oauth::LISTEN_TIMEOUT, &cancelled);
+            let result = run_sign_in(&core, ui.as_ref(), start, keep_client, oauth::LISTEN_TIMEOUT, &cancelled);
             signing_in.store(false, Ordering::SeqCst);
             match result {
                 Ok(tokens) => {
@@ -579,7 +628,10 @@ impl Worker {
             return;
         }
         self.unsaved_refresh = None;
-        self.use_access(tokens.access, tokens.expires_at);
+        let scopes = tokens.granted_scopes(None);
+        self.use_access(tokens.access, tokens.expires_at, scopes);
+        // The lawyer is in the browser: the window comes back in front, signed in.
+        self.ui.bring_to_front();
     }
 
     fn sign_out(&mut self) {
@@ -607,11 +659,11 @@ impl Worker {
     }
 }
 
-/// The sign-in up to its tokens: the confirmation, discovery, this device's registration, the browser. The
+/// The sign-in up to its tokens: the confirmation (not for `Start::User`), discovery, this device's registration, the browser. The
 /// registration is dropped when the browser never came back or LexCraft refused, so the next try registers again;
 /// but not with `keep_client`, when a refresh token made under it is kept (dropping it would strand that grant).
-fn run_sign_in(core: &Core, ui: &dyn Ui, asked_by_server: bool, keep_client: bool, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<Tokens, FlowError> {
-    if !ui.confirm_sign_in(asked_by_server) {
+fn run_sign_in(core: &Core, ui: &dyn Ui, start: Start, keep_client: bool, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<Tokens, FlowError> {
+    if start != Start::User && !ui.confirm_sign_in(start == Start::Server) {
         return Err(FlowError::Cancelled);
     }
     let endpoints = core.endpoints().map_err(FlowError::Failed)?;
@@ -720,6 +772,10 @@ mod tests {
     #[derive(Default)]
     struct FakeUi {
         confirmed: AtomicUsize,
+        /// How many times the browser was asked to open.
+        opened: AtomicUsize,
+        /// How many times the window was brought to the front.
+        fronted: AtomicUsize,
         said: Mutex<Vec<String>>,
         /// Whether the lawyer answers «Apri il browser» (default: «Annulla»).
         agree: bool,
@@ -730,11 +786,15 @@ mod tests {
             self.agree
         }
         fn open_browser(&self, _: &str) -> Result<(), String> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
             // The browser opens and nothing ever comes back from it.
             if self.agree { Ok(()) } else { Err("not in tests".into()) }
         }
         fn tell(&self, message: &str) {
             self.said.lock().unwrap().push(message.to_owned());
+        }
+        fn bring_to_front(&self) {
+            self.fronted.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -748,6 +808,12 @@ mod tests {
 
     impl Rig {
         fn new(routes: Vec<(&'static str, &'static str, u16, String)>, refresh: Option<&str>, registered: bool) -> Rig {
+            Rig::with_browser(routes, refresh, registered, false)
+        }
+
+        /// `browser_opens`: the lawyer's browser opens and nothing comes back from it (the sign-in stays open until it
+        /// times out or the lawyer signs out); otherwise the browser cannot be opened and the sign-in ends at once.
+        fn with_browser(routes: Vec<(&'static str, &'static str, u16, String)>, refresh: Option<&str>, registered: bool, browser_opens: bool) -> Rig {
             let mut all = vec![(
                 "GET",
                 "/.well-known/oauth-authorization-server",
@@ -769,7 +835,7 @@ mod tests {
             if let Some(token) = refresh {
                 entry.set_password(token).unwrap();
             }
-            let ui = Arc::new(FakeUi::default());
+            let ui = Arc::new(FakeUi { agree: browser_opens, ..FakeUi::default() });
             let (events, _inbox) = mpsc::channel();
             let worker = Worker::new(Arc::new(Core::new(origin, dir.clone(), entry)), ui.clone(), events);
             let sink = Sink::default();
@@ -818,7 +884,9 @@ mod tests {
         let sent = rig.sink.text();
         assert!(sent.starts_with("access=ACC-1 expires=") && sent.ends_with('\n'), "{sent:?}");
         assert_eq!(sent.lines().count(), 1);
-        let expires: u64 = sent.trim_end().rsplit('=').next().unwrap().parse().unwrap();
+        // No scope in the reply: the sources only, as the server reads a line without any.
+        assert!(sent.trim_end().ends_with(" scopes=sources:read"), "{sent:?}");
+        let expires: u64 = sent.split(" expires=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
         assert!(expires > oauth::now_unix() + 590 && expires <= oauth::now_unix() + 600);
         // The next renewal is planned a minute before the end.
         let at = rig.worker.renew_at.unwrap();
@@ -961,7 +1029,7 @@ mod tests {
         let mut rig = Rig::new(vec![("POST", "/oauth/revoke", 200, "{}".into())], None, true);
         rig.attach();
         rig.worker.handle(Event::SignOut);
-        let tokens = Tokens { access: "ACC".into(), refresh: Some("LATE".into()), expires_at: oauth::now_unix() + 600 };
+        let tokens = Tokens { access: "ACC".into(), refresh: Some("LATE".into()), expires_at: oauth::now_unix() + 600, scopes: None };
         rig.worker.handle(Event::Granted(tokens, 0)); // started before the sign-out bumped the epoch
         assert_eq!(rig.kept(), None);
         assert!(rig.worker.access.is_none());
@@ -975,7 +1043,7 @@ mod tests {
         for (keep_client, registration_stays) in [(true, true), (false, false)] {
             let rig = Rig::new(vec![], Some("KEPT"), true);
             let ui = FakeUi { agree: true, ..FakeUi::default() };
-            let error = run_sign_in(&rig.worker.core, &ui, false, keep_client, Duration::from_millis(200), &|| false).unwrap_err();
+            let error = run_sign_in(&rig.worker.core, &ui, Start::Menu, keep_client, Duration::from_millis(200), &|| false).unwrap_err();
             assert_eq!(error, FlowError::TimedOut);
             assert_eq!(rig.worker.core.stored_client_id().is_some(), registration_stays, "keep_client={keep_client}");
         }
@@ -1001,7 +1069,7 @@ mod tests {
     #[test]
     fn a_new_sign_in_gives_back_the_refresh_token_it_replaces() {
         let mut rig = Rig::new(vec![("POST", "/oauth/revoke", 200, "{}".into())], Some("OLD"), true);
-        let tokens = Tokens { access: "ACC-2".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600 };
+        let tokens = Tokens { access: "ACC-2".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600, scopes: None };
         rig.worker.handle(Event::Granted(tokens, 0));
         let requests = rig.requests();
         let revoke = requests.iter().find(|(line, _)| line.starts_with("POST /oauth/revoke")).unwrap();
@@ -1043,10 +1111,121 @@ mod tests {
         assert_eq!(rig.kept().as_deref(), Some("NEW"));
     }
 
+    // ---- the page's «Collega» (reason=user), and the window coming back --------------------------------------------
+
+    #[test]
+    fn the_pages_button_signs_in_at_once_without_the_confirmation() {
+        let mut rig = Rig::new(vec![], None, true);
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        wait_until("the browser", || rig.ui.opened.load(Ordering::SeqCst) == 1);
+        wait_until("the sign-in to end", || !rig.worker.signing_in.load(Ordering::SeqCst));
+        assert_eq!(rig.ui.confirmed.load(Ordering::SeqCst), 0, "the page has already said what leaves the computer");
+        // The menu keeps its dialog, and so does a search that needs the account.
+        rig.worker.handle(Event::SignIn);
+        wait_until("the menu's confirmation", || rig.ui.confirmed.load(Ordering::SeqCst) == 1);
+        wait_until("the sign-in to end", || !rig.worker.signing_in.load(Ordering::SeqCst));
+        rig.worker.last_prompt = None;
+        rig.worker.handle(Event::Needed(AccessReason::Missing));
+        wait_until("the search's confirmation", || rig.ui.confirmed.load(Ordering::SeqCst) == 2);
+    }
+
+    #[test]
+    fn the_pages_button_signs_in_again_for_a_lawyer_who_is_in() {
+        // «Ricollega LexCraft per leggerle qui»: a token that lacks a scope is not a reason to refuse.
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
+        rig.attach();
+        assert!(rig.worker.holds_valid_access());
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        wait_until("the browser", || rig.ui.opened.load(Ordering::SeqCst) == 1);
+        assert_eq!(rig.ui.confirmed.load(Ordering::SeqCst), 0);
+        assert!(rig.ui.said.lock().unwrap().iter().all(|m| !m.contains("già collegato")));
+    }
+
+    #[test]
+    fn a_sign_in_already_open_is_left_alone_and_the_button_is_throttled() {
+        let mut rig = Rig::with_browser(vec![], None, true, true);
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        wait_until("the browser", || rig.ui.opened.load(Ordering::SeqCst) == 1);
+        // Open and waiting for the browser: even past the throttle, a second press does nothing.
+        rig.worker.last_user = Some(Instant::now() - USER_EVERY - Duration::from_secs(1));
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(rig.ui.opened.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.ui.confirmed.load(Ordering::SeqCst), 0);
+        assert!(rig.worker.signing_in.load(Ordering::SeqCst));
+        // The lawyer signs out: the open sign-in ends (a stale one would give its grant back).
+        rig.worker.handle(Event::SignOut);
+        wait_until("the open sign-in to end", || !rig.worker.signing_in.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_pages_button_starts_a_sign_in_at_most_every_two_seconds() {
+        let mut rig = Rig::new(vec![], None, true);
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        wait_until("the browser", || rig.ui.opened.load(Ordering::SeqCst) == 1);
+        wait_until("the sign-in to end", || !rig.worker.signing_in.load(Ordering::SeqCst));
+        // That sign-in is over (the browser could not open), but two seconds have not passed.
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(rig.ui.opened.load(Ordering::SeqCst), 1);
+        rig.worker.last_user = Some(Instant::now() - USER_EVERY - Duration::from_millis(10));
+        rig.worker.handle(Event::Needed(AccessReason::User));
+        wait_until("the second sign-in", || rig.ui.opened.load(Ordering::SeqCst) == 2);
+    }
+
+    #[test]
+    fn the_server_is_told_the_scopes_and_the_window_comes_to_the_front_when_the_token_arrives() {
+        let mut rig = Rig::new(vec![], None, true);
+        rig.attach();
+        let tokens = Tokens {
+            access: "ACC-4".into(),
+            refresh: Some("FRESH".into()),
+            expires_at: oauth::now_unix() + 600,
+            scopes: Some(vec!["sources:read".into(), "community:read".into()]),
+        };
+        rig.worker.handle(Event::Granted(tokens, 0));
+        let sent = rig.sink.text();
+        assert!(sent.starts_with("access=ACC-4 expires=") && sent.ends_with(" scopes=sources:read,community:read\n"), "{sent:?}");
+        assert_eq!(rig.ui.fronted.load(Ordering::SeqCst), 1);
+        // A token that came back for the wrong sign-in (signed out meanwhile) brings nothing to the front.
+        rig.worker.handle(Event::SignOut);
+        let late = Tokens { access: "ACC-5".into(), refresh: Some("LATE".into()), expires_at: oauth::now_unix() + 600, scopes: None };
+        rig.worker.handle(Event::Granted(late, 0));
+        assert_eq!(rig.ui.fronted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_renewal_does_not_bring_the_window_forward_and_keeps_what_the_token_granted() {
+        let reply = |scope: &str| {
+            format!(r#"{{"access_token":"ACC-2","token_type":"Bearer","expires_in":600,"refresh_token":"NEW"{scope}}}"#)
+        };
+        // A renewal's reply that names no scope: the scopes the sign-in was granted stay.
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, reply(""))], Some("OLD"), true);
+        rig.attach();
+        let first = rig.sink.text();
+        assert!(first.ends_with(" scopes=sources:read\n"), "nothing held yet: the sources only: {first:?}");
+        rig.sink.0.lock().unwrap().clear();
+        rig.worker.access.as_mut().unwrap().scopes = vec!["sources:read".into(), "community:read".into()];
+        rig.worker.last_refresh = None;
+        rig.worker.refresh();
+        assert!(rig.sink.text().ends_with(" scopes=sources:read,community:read\n"), "{:?}", rig.sink.text());
+        assert_eq!(rig.ui.fronted.load(Ordering::SeqCst), 0, "a renewal is no sign-in");
+
+        // A renewal's reply that names its scopes: those are what the token grants now.
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, reply(r#","scope":"sources:read""#))], Some("OLD"), true);
+        rig.attach();
+        rig.worker.access.as_mut().unwrap().scopes = vec!["sources:read".into(), "community:read".into()];
+        rig.sink.0.lock().unwrap().clear();
+        rig.worker.last_refresh = None;
+        rig.worker.refresh();
+        assert!(rig.sink.text().ends_with(" scopes=sources:read\n"), "{:?}", rig.sink.text());
+    }
+
     #[test]
     fn a_sign_in_that_ended_before_the_server_was_up_is_sent_when_it_is() {
         let mut rig = Rig::new(vec![], None, true);
-        let tokens = Tokens { access: "ACC-3".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600 };
+        let tokens = Tokens { access: "ACC-3".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600, scopes: None };
         rig.worker.handle(Event::Granted(tokens, 0));
         assert_eq!(rig.sink.text(), "");
         rig.attach();
@@ -1058,7 +1237,7 @@ mod tests {
     fn a_granted_sign_in_keeps_the_refresh_token_and_gives_the_server_the_access_token() {
         let mut rig = Rig::new(vec![], None, true);
         rig.attach();
-        let tokens = Tokens { access: "ACC-2".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600 };
+        let tokens = Tokens { access: "ACC-2".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600, scopes: None };
         rig.worker.handle(Event::Granted(tokens, 0));
         assert_eq!(rig.kept().as_deref(), Some("FRESH"));
         assert!(rig.sink.text().starts_with("access=ACC-2 expires="));

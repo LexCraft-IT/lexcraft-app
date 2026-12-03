@@ -340,20 +340,68 @@ fn words(code: &str) -> String {
     }
 }
 
-fn page(message: &str) -> String {
+/// The page's script, run only by the final page of a good sign-in: the browser may refuse to close a tab it did not
+/// open, in which case the text on the page says what to do.
+const CLOSE_SCRIPT: &str = "<script>setTimeout(function(){window.close()},1500)</script>";
+
+/// The column of LexCraft's icon on its paper tile, inline (the app's own logo, all rights reserved: src-tauri/icons/
+/// NOTICE), simplified from the icon's SVG: the tile and the column, without the shadow and the highlight edge.
+const LOGO: &str = "<svg class=\"logo\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"100 100 824 824\" width=\"88\" height=\"88\" \
+    role=\"img\" aria-label=\"LexCraft\"><defs><linearGradient id=\"carta\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">\
+    <stop offset=\"0\" stop-color=\"#F8F6F2\"/><stop offset=\"1\" stop-color=\"#ECE8E1\"/></linearGradient></defs>\
+    <rect x=\"100\" y=\"100\" width=\"824\" height=\"824\" rx=\"237\" fill=\"url(#carta)\"/>\
+    <g transform=\"translate(512,507) scale(9.5976,5.0514)\"><rect x=\"-12.90\" y=\"-53.45\" width=\"25.80\" height=\"3.85\" fill=\"#2B2A28\"/>\
+    <path d=\"M-11.87 -49.90 L11.87 -49.90 L6.00 -43.72 L-6.00 -43.72 Z\" fill=\"#2B2A28\"/>\
+    <path d=\"M-6.00 -43.72 L6.00 -43.72 L7.50 45.47 L-7.50 45.47 Z\" fill=\"#8A8478\"/>\
+    <rect x=\"-2.74\" y=\"-40.72\" width=\"1.49\" height=\"82.89\" fill=\"#F1EEE8\"/><rect x=\"1.26\" y=\"-40.72\" width=\"1.49\" height=\"82.89\" fill=\"#F1EEE8\"/>\
+    <rect x=\"-9.90\" y=\"45.17\" width=\"19.80\" height=\"4.43\" rx=\"2.01\" fill=\"#2B2A28\"/>\
+    <rect x=\"-13.90\" y=\"49.30\" width=\"27.80\" height=\"4.15\" fill=\"#2B2A28\"/></g></svg>";
+
+/// What the browser is shown at the end (contract G-659, section 7.4): LexCraft's look (the paper tile's colours, the
+/// column, the system's font), a title and a plain sentence. Every word is fixed here: nothing of the request is ever
+/// put in the page. `close` adds the script that tries to close the tab; `hint` is the second line, if any.
+fn page(title: &str, message: &str, hint: Option<&str>, close: bool) -> String {
+    let hint = hint.map(|text| format!("<p class=\"hint\">{text}</p>")).unwrap_or_default();
     format!(
-        "<!doctype html><html lang=\"it\"><head><meta charset=\"utf-8\"><title>LexCraft</title>\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>\
-         <body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:20vh auto;padding:0 1rem;text-align:center\">\
-         <h1 style=\"font-size:1.4rem\">LexCraft</h1><p>{message}</p></body></html>"
+        "<!doctype html><html lang=\"it\"><head><meta charset=\"utf-8\"><title>{title}</title>\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <style>html{{height:100%}}\
+         body{{margin:0;min-height:100%;display:flex;align-items:center;justify-content:center;\
+         background:linear-gradient(#F8F6F2,#ECE8E1);color:#2B2A28;\
+         font-family:system-ui,-apple-system,'Segoe UI',sans-serif;text-align:center}}\
+         main{{max-width:30rem;padding:2rem 1.25rem}}\
+         .logo{{filter:drop-shadow(0 6px 10px rgba(0,0,0,.18))}}\
+         h1{{font-size:1.6rem;font-weight:600;margin:1.5rem 0 .75rem}}\
+         p{{font-size:1.05rem;line-height:1.5;margin:.5rem 0}}\
+         .hint{{color:#8A8478;font-size:.95rem}}</style></head>\
+         <body><main>{LOGO}<h1>{title}</h1><p>{message}</p>{hint}</main>{script}</body></html>",
+        script = if close { CLOSE_SCRIPT } else { "" }
     )
 }
+
+/// The page of a good sign-in.
+fn done_page() -> String {
+    page("Fatto", "LexCraft è collegato al tuo account. Puoi chiudere questa scheda e tornare all'app.", None, true)
+}
+
+/// The page of a sign-in that did not complete: a plain reason, and where to go on.
+fn failed_page(reason: &str) -> String {
+    page("Accesso non riuscito", reason, Some("Riprova dall'app."), false)
+}
+
+/// The page of any other request to the listener (a favicon, a stray program).
+fn stray_page(message: &str) -> String {
+    page("LexCraft", message, None, false)
+}
+
+/// The browser's final page is LexCraft's own: no network, no frame, no fonts or scripts but its own inline ones.
+const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:";
 
 fn respond(mut stream: TcpStream, status: &str, body: &str) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
          Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n",
+         Content-Security-Policy: {PAGE_CSP}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body.as_bytes())).and_then(|_| stream.flush());
@@ -394,15 +442,15 @@ fn handle(mut stream: TcpStream, state: &str, issuer: &str, until: Instant, canc
     let head = read_head(&mut stream, until, cancelled)?;
     let line = head.lines().next().unwrap_or_default();
     match parse_request_line(line) {
-        Incoming::NotFound => respond(stream, "404 Not Found", &page("Pagina non trovata.")),
-        Incoming::WrongMethod => respond(stream, "405 Method Not Allowed", &page("Richiesta non valida.")),
-        Incoming::Malformed => respond(stream, "400 Bad Request", &page("Richiesta non valida.")),
+        Incoming::NotFound => respond(stream, "404 Not Found", &stray_page("Pagina non trovata.")),
+        Incoming::WrongMethod => respond(stream, "405 Method Not Allowed", &stray_page("Richiesta non valida.")),
+        Incoming::Malformed => respond(stream, "400 Bad Request", &stray_page("Richiesta non valida.")),
         Incoming::Callback(query) => {
             let result = check_callback(query.as_ref(), state, issuer);
             match &result {
-                Ok(_) => respond(stream, "200 OK", &page("Accesso ricevuto. Puoi chiudere questa scheda e tornare a LexCraft.")),
-                Err(FlowError::Declined(_)) => respond(stream, "200 OK", &page("Accesso annullato. Puoi chiudere questa scheda.")),
-                Err(_) => respond(stream, "400 Bad Request", &page("L'accesso non è riuscito. Chiudi questa scheda e riprova da LexCraft.")),
+                Ok(_) => respond(stream, "200 OK", &done_page()),
+                Err(FlowError::Declined(_)) => respond(stream, "200 OK", &failed_page("L'accesso è stato annullato o rifiutato.")),
+                Err(_) => respond(stream, "400 Bad Request", &failed_page("La risposta non era quella attesa: non è stato salvato nulla.")),
             }
             return Some(result);
         }
@@ -411,7 +459,7 @@ fn handle(mut stream: TcpStream, state: &str, issuer: &str, until: Instant, canc
 }
 
 /// Waits for `GET /callback` on the listener, up to `deadline`, and returns its code. The first callback decides: its
-/// `state` and `iss` are checked, an Italian page answers the browser, and the listener is done. Other requests (a
+/// `state` and `iss` are checked, LexCraft's own final page answers the browser, and the listener is done. Other requests (a
 /// favicon, a stray program) get an error page and do not end the wait. `cancelled` is asked every 50 ms.
 pub fn wait_for_callback(listener: &TcpListener, state: &str, issuer: &str, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<String, FlowError> {
     wait_for_callback_within(listener, state, issuer, deadline, cancelled, CONNECTION_TIME)
@@ -459,6 +507,33 @@ pub struct Tokens {
     pub refresh: Option<String>,
     /// Unix seconds.
     pub expires_at: u64,
+    /// The reply's `scope` (space-separated in OAuth), each one `[a-z:]+`; None when the reply has none. See
+    /// `granted_scopes`.
+    pub scopes: Option<Vec<String>>,
+}
+
+impl Tokens {
+    /// What the token grants for the server's line: the reply's scopes, else `fallback` (what a refresh already held),
+    /// else `sources:read` only (contract G-659, section 7.4).
+    pub fn granted_scopes(&self, fallback: Option<&[String]>) -> Vec<String> {
+        match (&self.scopes, fallback) {
+            (Some(scopes), _) if !scopes.is_empty() => scopes.clone(),
+            (_, Some(held)) if !held.is_empty() => held.to_vec(),
+            _ => vec![crate::sidecar::DEFAULT_SCOPE.to_owned()],
+        }
+    }
+}
+
+/// The scopes of a reply's `scope`: space-separated, those that are `[a-z:]+` kept once each, at most `MAX_SCOPES`.
+/// A scope the server would not read is dropped here, never passed on.
+fn parse_scopes(text: &str) -> Vec<String> {
+    let mut scopes: Vec<String> = Vec::new();
+    for scope in text.split_whitespace().filter(|scope| crate::sidecar::is_scope(scope)) {
+        if scopes.len() < crate::sidecar::MAX_SCOPES && !scopes.iter().any(|known| known == scope) {
+            scopes.push(scope.to_owned());
+        }
+    }
+    scopes
 }
 
 /// Why a token request did not give tokens.
@@ -491,7 +566,12 @@ pub fn parse_tokens(body: &str, now: u64) -> Result<Tokens, String> {
         Some(serde_json::Value::String(r)) if !r.is_empty() && r.len() <= MAX_REFRESH_TOKEN && r.bytes().all(|b| b.is_ascii_graphic()) => Some(r.clone()),
         Some(_) => return Err("the token reply has an unusable refresh token".into()),
     };
-    Ok(Tokens { access: access.to_owned(), refresh, expires_at: now + lifetime })
+    let scopes = match value.get("scope") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(parse_scopes(text)),
+        Some(_) => return Err("the token reply has an unusable scope".into()),
+    };
+    Ok(Tokens { access: access.to_owned(), refresh, expires_at: now + lifetime, scopes })
 }
 
 fn token_result(reply: Result<Reply, String>, now: u64) -> Result<Tokens, TokenError> {
@@ -767,7 +847,10 @@ pub(crate) mod tests {
     fn tokens_are_read_strictly() {
         let reply = |access: &str, extra: &str| format!(r#"{{"access_token":"{access}","token_type":"Bearer","expires_in":600{extra}}}"#);
         let t = parse_tokens(&reply("abc_DEF-123", r#","refresh_token":"r.t-1","scope":"sources:read""#), 1000).unwrap();
-        assert_eq!(t, Tokens { access: "abc_DEF-123".into(), refresh: Some("r.t-1".into()), expires_at: 1600 });
+        assert_eq!(
+            t,
+            Tokens { access: "abc_DEF-123".into(), refresh: Some("r.t-1".into()), expires_at: 1600, scopes: Some(vec!["sources:read".into()]) }
+        );
         assert_eq!(parse_tokens(&reply("abc", ""), 1000).unwrap().refresh, None);
         assert!(parse_tokens(&reply("a b", ""), 0).is_err());
         assert!(parse_tokens(&reply("a.b", ""), 0).is_err());
@@ -834,8 +917,9 @@ pub(crate) mod tests {
         assert_eq!(code, "the-code");
         let answer = client.join().unwrap();
         assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
-        assert!(answer.contains("charset=utf-8") && answer.contains("Content-Security-Policy"), "{answer}");
-        assert!(answer.contains("Puoi chiudere questa scheda e tornare a LexCraft."), "{answer}");
+        assert!(answer.contains("charset=utf-8"), "{answer}");
+        assert!(answer.contains("<title>Fatto</title>"), "{answer}");
+        assert!(answer.contains("LexCraft è collegato al tuo account. Puoi chiudere questa scheda e tornare all'app."), "{answer}");
         // The page is fixed text: nothing of the request is reflected.
         assert!(!answer.contains("the-code"), "{answer}");
     }
@@ -856,7 +940,8 @@ pub(crate) mod tests {
             assert!(matches!(error, FlowError::Mismatch(_)), "{query}: {error:?}");
             assert!(format!("{error:?}").contains(wanted), "{query}: {error:?}");
             let answer = client.join().unwrap();
-            assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("L'accesso non è riuscito"), "{answer}");
+            assert!(answer.starts_with("HTTP/1.1 400") && answer.contains("Accesso non riuscito") && answer.contains("Riprova dall'app."), "{answer}");
+            assert!(!answer.contains("Fatto") && !answer.contains("<script"), "{answer}");
         }
     }
 
@@ -866,7 +951,9 @@ pub(crate) mod tests {
         let client = std::thread::spawn(move || browser(port, "GET /callback?error=access_denied&state=S&iss=x HTTP/1.1\r\n\r\n"));
         let error = wait_for_callback(&listener, "S", "https://example.org", soon(), &|| false).unwrap_err();
         assert_eq!(error, FlowError::Declined("access_denied".into()));
-        assert!(client.join().unwrap().contains("Accesso annullato"));
+        let answer = client.join().unwrap();
+        assert!(answer.contains("<title>Accesso non riuscito</title>") && answer.contains("annullato"), "{answer}");
+        assert!(answer.contains("Riprova dall'app.") && !answer.contains("<script"), "{answer}");
     }
 
     #[test]
@@ -938,6 +1025,117 @@ pub(crate) mod tests {
         assert_eq!(wait_for_callback(&listener, "S", "I", soon(), &|| false), Ok("c".into()));
         client.join().unwrap();
         drop(idle);
+    }
+
+    /// What the browser is told: the head and the body of an answer.
+    fn split(answer: &str) -> (&str, &str) {
+        answer.split_once("\r\n\r\n").expect("an HTTP answer")
+    }
+
+    #[test]
+    fn the_final_page_is_lexcrafts_own_and_closes_itself() {
+        let page = done_page();
+        assert!(page.starts_with("<!doctype html><html lang=\"it\">") && page.contains("<meta charset=\"utf-8\">"));
+        assert!(page.contains("<title>Fatto</title>") && page.contains("<h1>Fatto</h1>"));
+        assert!(page.contains("<p>LexCraft è collegato al tuo account. Puoi chiudere questa scheda e tornare all'app.</p>"));
+        // The look: the paper tile's colours, the text colour, the system font, the column logo inline.
+        for wanted in ["#F8F6F2", "#ECE8E1", "#2B2A28", "system-ui", "<svg", "</svg>", "aria-label=\"LexCraft\""] {
+            assert!(page.contains(wanted), "{wanted}");
+        }
+        // It tries to close the tab after 1.5 s, and loads nothing from anywhere.
+        assert!(page.contains("setTimeout(function(){window.close()},1500)"));
+        assert_eq!(page.matches("<script>").count(), 1);
+        // The one address in it is the SVG's own namespace, which is no request; with it set aside, none is left.
+        let xmlns = "xmlns=\"http://www.w3.org/2000/svg\"";
+        assert_eq!(page.matches(xmlns).count(), 1);
+        let rest = page.replace(xmlns, "");
+        for outside in ["http://", "https://", "src=", "href=", "@import", "url(http", "<iframe", "<link"] {
+            assert!(!rest.contains(outside), "{outside}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_failed_says_why_and_never_closes_itself() {
+        for page in [
+            failed_page("L'accesso è stato annullato o rifiutato."),
+            failed_page("La risposta non era quella attesa: non è stato salvato nulla."),
+        ] {
+            assert!(page.contains("<title>Accesso non riuscito</title>") && page.contains("<h1>Accesso non riuscito</h1>"));
+            assert!(page.contains("Riprova dall'app.") && page.contains("<svg"));
+            assert!(!page.contains("<script") && !page.contains("window.close") && !page.contains("Fatto"));
+        }
+        let stray = stray_page("Pagina non trovata.");
+        assert!(stray.contains("Pagina non trovata.") && !stray.contains("<script") && !stray.contains("Fatto"));
+    }
+
+    #[test]
+    fn the_browser_gets_the_contracts_csp_on_every_answer_and_nothing_of_its_request() {
+        assert_eq!(PAGE_CSP, "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:");
+        let hostile = "%3Cscript%3Ealert(1)%3C%2Fscript%3E%22%3E%3Cimg%20src%3Dx%3E";
+        let payload = "<script>alert(1)</script>";
+        for (query, status) in [
+            (format!("code={hostile}&state=S&iss=https%3A%2F%2Fexample.org"), "200"),
+            (format!("code={hostile}&state={hostile}&iss={hostile}"), "400"),
+            (format!("error={hostile}&state=S&iss={hostile}"), "200"),
+            (format!("error=access_denied&state=S&iss={hostile}&code={hostile}"), "200"),
+            (format!("code=a&code={hostile}&state=S"), "400"),
+        ] {
+            let (listener, port) = listener();
+            let request = format!("GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let client = std::thread::spawn(move || browser(port, &request));
+            let _ = wait_for_callback(&listener, "S", "https://example.org", soon(), &|| false);
+            let answer = client.join().unwrap();
+            let (head, body) = split(&answer);
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{query}: {head}");
+            assert!(head.contains(&format!("Content-Security-Policy: {PAGE_CSP}\r\n")), "{head}");
+            assert!(head.contains("Cache-Control: no-store") && head.contains("X-Content-Type-Options: nosniff") && head.contains("Referrer-Policy: no-referrer"));
+            assert!(head.contains(&format!("Content-Length: {}", body.len())), "{head}");
+            for echoed in [payload, hostile, "alert(1)", "<img", "access_denied", "example.org"] {
+                assert!(!answer.contains(echoed), "{query}: {echoed} is in the answer");
+            }
+        }
+        // Strays get the same head and the same look.
+        let (listener, port) = listener();
+        let client = std::thread::spawn(move || {
+            let stray = browser(port, &format!("GET /{hostile} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
+            browser(port, "GET /callback?code=c&state=S&iss=I HTTP/1.1\r\n\r\n");
+            stray
+        });
+        let _ = wait_for_callback(&listener, "S", "I", soon(), &|| false);
+        let stray = client.join().unwrap();
+        let (head, body) = split(&stray);
+        assert!(head.starts_with("HTTP/1.1 404") && head.contains(PAGE_CSP) && body.contains("<svg") && !stray.contains("alert"));
+    }
+
+    #[test]
+    fn scopes_are_read_from_the_reply_and_only_those_the_server_reads() {
+        let reply = |extra: &str| format!(r#"{{"access_token":"abc","token_type":"Bearer","expires_in":600{extra}}}"#);
+        let scopes = |extra: &str| parse_tokens(&reply(extra), 0).unwrap().scopes;
+        assert_eq!(scopes(r#","scope":"sources:read community:read""#), Some(vec!["sources:read".into(), "community:read".into()]));
+        assert_eq!(scopes(r#","scope":"  sources:read   sources:read ""#), Some(vec!["sources:read".into()]));
+        // Ones the server would not read are dropped; what is left is what is granted.
+        assert_eq!(scopes(r#","scope":"sources:read Evil,scope a=b""#), Some(vec!["sources:read".into()]));
+        assert_eq!(scopes(r#","scope":"""#), Some(vec![]));
+        assert_eq!(scopes(""), None);
+        assert_eq!(scopes(r#","scope":null"#), None);
+        assert!(parse_tokens(&reply(r#","scope":["sources:read"]"#), 0).is_err());
+        assert!(parse_tokens(&reply(r#","scope":5"#), 0).is_err());
+        let many = (0..40).map(|n| format!("a{}", ":".repeat(n + 1))).collect::<Vec<_>>().join(" ");
+        assert!(parse_scopes(&many).len() <= crate::sidecar::MAX_SCOPES);
+    }
+
+    #[test]
+    fn a_token_without_scope_grants_the_sources_only() {
+        let tokens = |scopes: Option<Vec<String>>| Tokens { access: "a".into(), refresh: None, expires_at: 1, scopes };
+        let words = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(tokens(None).granted_scopes(None), words(&["sources:read"]));
+        assert_eq!(tokens(Some(vec![])).granted_scopes(None), words(&["sources:read"]));
+        assert_eq!(tokens(Some(words(&["sources:read", "community:read"]))).granted_scopes(None), words(&["sources:read", "community:read"]));
+        // A reply that says nothing keeps what a renewal already held; one that says something wins.
+        let held = words(&["sources:read", "community:read"]);
+        assert_eq!(tokens(None).granted_scopes(Some(&held)), held);
+        assert_eq!(tokens(Some(words(&["sources:read"]))).granted_scopes(Some(&held)), words(&["sources:read"]));
+        assert_eq!(tokens(None).granted_scopes(Some(&[])), words(&["sources:read"]));
     }
 
     // ---- the whole flow, against a stand-in authorization server on this computer's loopback ----------------------
