@@ -23,6 +23,8 @@ const app = path.join(root, 'src-tauri/target/debug', windows ? 'lexcraft.exe' :
 const work = mkdtempSync(path.join(tmpdir(), 'lexcraft-ui-smoke-'));
 const keyService = `it.lexcraft.app.ui-smoke-${randomBytes(6).toString('hex')}`;
 const DRIVER = 'http://127.0.0.1:4444';
+/** G-618's cap, in private bytes, with the window open and used. */
+const MEMORY_CAP_MB = 450;
 
 let passed = 0;
 let failed = 0;
@@ -127,12 +129,42 @@ try {
       .catch((e) => done({ error: String(e) }));`);
   check('a write from the page (its cookie, its header) is accepted and reads back', write.status === 201 && write.read === 200 && write.name === 'Prova UI', JSON.stringify(write));
 
-  // The memory measure (task 7): the working set of the shell, its server and the WebView, the page open and used.
+  // The memory measure (task 7, G-618): per process, private bytes (what the process alone holds; the cap is read on
+  // it) and working set (which counts the pages the WebView2 processes share once per process), with the WebView2
+  // process kind from its command line. Once with the window open and used, once 20 s after minimising it.
   if (windows) {
-    const sizes = execFileSync('powershell.exe', ['-NoProfile', '-Command',
-      "'lexcraft','node*','msedgewebview2' | ForEach-Object { \$n = \$_; \$mb = [math]::Round(((Get-Process -Name \$n -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum).Sum) / 1MB); \"\$n=\$mb\" }"], { encoding: 'utf8' }).trim().split(/\s+/);
-    const total = sizes.reduce((sum, entry) => sum + Number(entry.split('=')[1] || 0), 0);
-    console.log(`# memory (working set, MB): ${sizes.join(' ')} total=${total}`);
+    const measure = (label) => {
+      const script = [
+        "$rows = Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'lexcraft*' -or $_.Name -like 'node*' -or $_.Name -like 'msedgewebview2*' }",
+        "foreach ($r in $rows) { $p = Get-Process -Id $r.ProcessId -ErrorAction SilentlyContinue; if ($p) {",
+        "  $kind = if ($r.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } else { 'main' }",
+        "  '{0}|{1}|{2}|{3}' -f $r.Name, $kind, [math]::Round($p.PrivateMemorySize64 / 1MB), [math]::Round($p.WorkingSet64 / 1MB) } }",
+      ].join('; ');
+      const rows = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' }).trim().split(/\r?\n/).filter(Boolean);
+      let privateTotal = 0;
+      let workingTotal = 0;
+      for (const row of rows) {
+        const [name, kind, priv, ws] = row.split('|');
+        // The test's own Node (this script) is not the app's: the app's server is the bundled node-<triple>.exe.
+        if (name.toLowerCase() === 'node.exe') continue;
+        privateTotal += Number(priv) || 0;
+        workingTotal += Number(ws) || 0;
+        console.log(`# memory ${label}: ${name} ${kind} private=${priv} MB working=${ws} MB`);
+      }
+      console.log(`# memory ${label}: total private=${privateTotal} MB working=${workingTotal} MB`);
+      return privateTotal;
+    };
+    const open = measure('open');
+    // G-618: the cap is read on private bytes, with the window open and used (450 MB; 500 once the MCP ships).
+    check(`the app holds at most ${MEMORY_CAP_MB} MB of private memory with the window open and used`, open > 0 && open <= MEMORY_CAP_MB, `${open} MB`);
+    try {
+      await wd('POST', `/session/${session}/window/minimize`, {});
+      await sleep(20_000);
+      measure('minimised');
+    } catch (error) {
+      console.log(`# memory minimised: not measured (${error instanceof Error ? error.message.slice(0, 120) : error})`);
+    }
+    await wd('POST', `/session/${session}/window/maximize`, {}).catch(() => null);
   }
 
   await run("window.location.href = 'http://127.0.0.1:1/'");
