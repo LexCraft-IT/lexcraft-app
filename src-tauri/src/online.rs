@@ -9,7 +9,7 @@
 //! The sign-in waits for a browser for minutes, so it runs on a thread of its own and hands its tokens to the worker.
 
 use crate::oauth::{self, Endpoints, FlowError, Origin, TokenError, Tokens};
-use crate::sidecar::{access_line, AccessReason, ServerInput, SIGNED_OUT_LINE};
+use crate::sidecar::{access_lines, AccessReason, ServerInput, SIGNED_OUT_LINE};
 use keyring_core::{Entry, Error as KeyringError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -490,9 +490,9 @@ impl Worker {
         })
     }
 
-    fn send(&self, line: &str) {
+    fn send(&self, lines: &[&str]) {
         if let Some(input) = &self.input {
-            if let Err(error) = input.send_line(line) {
+            if let Err(error) = input.send_lines(lines) {
                 eprintln!("[lexcraft] online: the server's input: {error}");
             }
         }
@@ -500,8 +500,9 @@ impl Worker {
 
     fn push_access(&self) {
         if let Some(access) = &self.access {
-            match access_line(&access.token, access.expires, &access.scopes) {
-                Some(line) => self.send(&line),
+            // Two lines, the plain one first, for a core that does not read `scopes=` (see `access_lines`).
+            match access_lines(&access.token, access.expires, &access.scopes) {
+                Some([plain, scoped]) => self.send(&[&plain, &scoped]),
                 None => eprintln!("[lexcraft] online: the access token cannot be sent to the server"),
             }
         }
@@ -520,7 +521,7 @@ impl Worker {
         self.unsaved_refresh = None;
         self.access = None;
         self.renew_at = None;
-        self.send(SIGNED_OUT_LINE);
+        self.send(&[SIGNED_OUT_LINE]);
         deleted
     }
 
@@ -883,10 +884,11 @@ mod tests {
         assert_eq!(rig.kept().as_deref(), Some("NEW.refresh"));
         let sent = rig.sink.text();
         assert!(sent.starts_with("access=ACC-1 expires=") && sent.ends_with('\n'), "{sent:?}");
-        assert_eq!(sent.lines().count(), 1);
-        // No scope in the reply: the sources only, as the server reads a line without any.
-        assert!(sent.trim_end().ends_with(" scopes=sources:read"), "{sent:?}");
-        let expires: u64 = sent.split(" expires=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        // The plain line, then the one with the scopes (none in the reply: the sources only).
+        let lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(lines.len(), 2, "{sent:?}");
+        assert!(lines[1].ends_with(" scopes=sources:read") && lines[1].starts_with(lines[0]), "{sent:?}");
+        let expires: u64 = lines[0].split(" expires=").nth(1).unwrap().parse().unwrap();
         assert!(expires > oauth::now_unix() + 590 && expires <= oauth::now_unix() + 600);
         // The next renewal is planned a minute before the end.
         let at = rig.worker.renew_at.unwrap();
@@ -1193,6 +1195,37 @@ mod tests {
         let late = Tokens { access: "ACC-5".into(), refresh: Some("LATE".into()), expires_at: oauth::now_unix() + 600, scopes: None };
         rig.worker.handle(Event::Granted(late, 0));
         assert_eq!(rig.ui.fronted.load(Ordering::SeqCst), 1);
+    }
+
+    /// The core pinned today reads only `access=<token> expires=<n>` and drops any other line: the plain line goes first
+    /// so that it has its token, the scoped one after, which a newer core takes as the one that stands.
+    #[test]
+    fn every_new_token_is_written_twice_the_plain_line_first_and_signing_out_once() {
+        let mut rig = Rig::new(vec![], None, true);
+        rig.attach();
+        let tokens = Tokens {
+            access: "ACC-6".into(),
+            refresh: Some("FRESH".into()),
+            expires_at: 1_900_000_000,
+            scopes: Some(vec!["sources:read".into(), "community:read".into()]),
+        };
+        rig.worker.handle(Event::Granted(tokens, 0));
+        assert_eq!(
+            rig.sink.text(),
+            "access=ACC-6 expires=1900000000\naccess=ACC-6 expires=1900000000 scopes=sources:read,community:read\n"
+        );
+        // The first of the two is exactly what the older core accepts.
+        let plain = rig.sink.text().lines().next().unwrap().to_owned();
+        assert!(plain.strip_prefix("access=ACC-6 expires=").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())));
+        // Sent again (the server lost it): again both, in the same order.
+        rig.sink.0.lock().unwrap().clear();
+        rig.worker.handle(Event::Needed(AccessReason::Missing));
+        assert_eq!(rig.sink.text().lines().count(), 2);
+        assert!(rig.sink.text().lines().nth(1).unwrap().contains(" scopes="));
+        // Signing out stays one line.
+        rig.sink.0.lock().unwrap().clear();
+        rig.worker.handle(Event::SignOut);
+        assert_eq!(rig.sink.text(), "access=\n");
     }
 
     #[test]

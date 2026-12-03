@@ -53,11 +53,18 @@ impl ServerInput {
     }
 
     /// Writes one line (the text without its newline) and flushes. An error when the server has stopped.
+    #[cfg(test)]
     pub fn send_line(&self, line: &str) -> std::io::Result<()> {
-        debug_assert!(!line.contains('\n'));
+        self.send_lines(&[line])
+    }
+
+    /// Writes these lines, in order, in one write under one lock (nothing can come between them), and flushes. An error
+    /// when the server has stopped.
+    pub fn send_lines(&self, lines: &[&str]) -> std::io::Result<()> {
+        debug_assert!(lines.iter().all(|line| !line.contains('\n')));
         let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let writer = guard.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the server has stopped"))?;
-        writer.write_all(format!("{line}\n").as_bytes())?;
+        writer.write_all(lines.iter().map(|line| format!("{line}\n")).collect::<String>().as_bytes())?;
         writer.flush()
     }
 
@@ -158,6 +165,20 @@ pub fn access_line(token: &str, expires: u64, scopes: &[String]) -> Option<Strin
     }
     let scopes = if scopes.is_empty() { DEFAULT_SCOPE.to_owned() } else { scopes.join(",") };
     Some(format!("access={token} expires={expires} scopes={scopes}"))
+}
+
+/// `access=<token> expires=<unix seconds>`: the line as the first version of the contract has it, with no scopes.
+pub fn plain_access_line(token: &str, expires: u64) -> Option<String> {
+    access_line(token, expires, &[]).map(|_| format!("access={token} expires={expires}"))
+}
+
+/// The two lines that give the server an access token, in the order they are written: the plain one, then the one with
+/// `scopes=`. Two lines because the shell may run with a core that does not yet read `scopes=`: that core (lexcraft-core
+/// v1.74.0, which accepts only `access=<token> expires=<n>` and drops any other line with a warning on stderr that
+/// never carries the token) takes the first and drops the second, so it still has its token; a core that reads
+/// `scopes=` takes both, and the last, with the scopes, is the one that stands. None for what `access_line` refuses.
+pub fn access_lines(token: &str, expires: u64, scopes: &[String]) -> Option<[String; 2]> {
+    Some([plain_access_line(token, expires)?, access_line(token, expires, scopes)?])
 }
 
 /// `access=`: signed out, the server forgets the token at once.
@@ -445,6 +466,33 @@ mod tests {
         assert!(access_line("abc", 1, &[ "a".repeat(40) ]).is_some());
         assert_eq!(access_line("abc", 1, &[ "a".repeat(41) ]), None);
         assert_eq!(SIGNED_OUT_LINE, "access=");
+    }
+
+    #[test]
+    fn a_token_is_given_in_two_lines_the_plain_one_first() {
+        let scopes = vec!["sources:read".to_owned(), "community:read".to_owned()];
+        assert_eq!(
+            access_lines("abc-DEF_1", 1_800_000_000, &scopes),
+            Some(["access=abc-DEF_1 expires=1800000000".to_owned(), "access=abc-DEF_1 expires=1800000000 scopes=sources:read,community:read".to_owned()])
+        );
+        // The first is exactly what the first version of the contract reads: `^access=([A-Za-z0-9_-]{1,512}) expires=(\d{1,15})$`.
+        let [plain, scoped] = access_lines(&"a".repeat(512), 123_456_789_012_345, &[]).unwrap();
+        assert_eq!(plain, format!("access={} expires=123456789012345", "a".repeat(512)));
+        assert!(scoped.ends_with(" scopes=sources:read") && scoped.starts_with(&plain));
+        // Nothing is sent when either line would be refused.
+        assert_eq!(access_lines("a b", 1, &[]), None);
+        assert_eq!(access_lines("abc", 1, &["Bad".to_owned()]), None);
+        assert_eq!(plain_access_line("", 1), None);
+    }
+
+    #[test]
+    fn two_lines_go_in_one_write_in_order() {
+        let sink = Sink::default();
+        let input = ServerInput::new(sink.clone());
+        input.send_lines(&["access=a expires=1", "access=a expires=1 scopes=sources:read"]).unwrap();
+        assert_eq!(String::from_utf8(sink.0.lock().unwrap().clone()).unwrap(), "access=a expires=1\naccess=a expires=1 scopes=sources:read\n");
+        input.close(Duration::from_millis(50));
+        assert_eq!(input.send_lines(&["access="]).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     /// A writer the test can read back.
