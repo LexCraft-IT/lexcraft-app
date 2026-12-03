@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The submodules are pinned at a release tag of their repository (as lexcraft-core pins its own components).
-// One exception, for a time: until lexcraft-web's first release with the session cookie (A.1 step 2, web #20 and #22),
-// `web` may also sit at a commit of its `develop`, which the app needs to open signed in. That release's pull request
-// moves `web` to its tag and empties DEVELOP_ALLOWED.
+// DEVELOP_ALLOWED once let `web` sit at a commit of its `develop` until its first release with the session cookie
+// (A.1 step 2); web v1.75.1 is that release, so the set is empty and both submodules must be at a tag. A submodule
+// named here again may sit at a commit of its `develop`, for a time, with the reason written beside it.
 //   node scripts/check-pins.mjs
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const git = (cwd, ...args) => execFileSync('git', args, { cwd: path.join(root, cwd), encoding: 'utf8' }).trim();
-const DEVELOP_ALLOWED = new Set(['web']);
+const DEVELOP_ALLOWED = new Set();
 let failed = false;
 
 for (const sub of ['core', 'web']) {
