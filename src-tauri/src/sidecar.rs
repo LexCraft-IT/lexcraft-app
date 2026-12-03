@@ -53,11 +53,18 @@ impl ServerInput {
     }
 
     /// Writes one line (the text without its newline) and flushes. An error when the server has stopped.
+    #[cfg(test)]
     pub fn send_line(&self, line: &str) -> std::io::Result<()> {
-        debug_assert!(!line.contains('\n'));
+        self.send_lines(&[line])
+    }
+
+    /// Writes these lines, in order, in one write under one lock (nothing can come between them), and flushes. An error
+    /// when the server has stopped.
+    pub fn send_lines(&self, lines: &[&str]) -> std::io::Result<()> {
+        debug_assert!(lines.iter().all(|line| !line.contains('\n')));
         let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let writer = guard.as_mut().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the server has stopped"))?;
-        writer.write_all(format!("{line}\n").as_bytes())?;
+        writer.write_all(lines.iter().map(|line| format!("{line}\n")).collect::<String>().as_bytes())?;
         writer.flush()
     }
 
@@ -117,14 +124,18 @@ pub enum AccessReason {
     Expired,
     /// LexCraft online answered 401 to a forwarded request.
     Refused,
+    /// The lawyer pressed «Collega» in the page: sign in at once, without the native confirmation (the page has
+    /// already shown the privacy sentence), whether or not a token is held (the page may ask for more scopes).
+    User,
 }
 
-/// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused>`, or None for any other line.
+/// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused|user>`, or None for any other line.
 pub fn parse_access_needed(line: &str) -> Option<AccessReason> {
     match line.strip_suffix('\r').unwrap_or(line).strip_prefix("LEXCRAFT_ACCESS_NEEDED reason=")? {
         "missing" => Some(AccessReason::Missing),
         "expired" => Some(AccessReason::Expired),
         "refused" => Some(AccessReason::Refused),
+        "user" => Some(AccessReason::User),
         _ => None,
     }
 }
@@ -132,11 +143,42 @@ pub fn parse_access_needed(line: &str) -> Option<AccessReason> {
 /// The longest access token the server reads (base64url).
 const MAX_ACCESS_TOKEN: usize = 512;
 
-/// `access=<token> expires=<unix seconds>`: the current access token, as the server reads it. None for a token that
-/// is not base64url or is too long: the server would ignore the line, so it is never sent.
-pub fn access_line(token: &str, expires: u64) -> Option<String> {
+/// What a token without a `scope` in its reply is taken to grant (contract G-659, section 7.4).
+pub const DEFAULT_SCOPE: &str = "sources:read";
+/// The longest scope the server reads, and the most it takes on one line (contract section 7.1: the core reads
+/// `[a-z:]{1,40}(,[a-z:]{1,40}){0,7}` and drops the whole line for more).
+pub const MAX_SCOPE_LEN: usize = 40;
+pub const MAX_SCOPES: usize = 8;
+
+/// A scope as the server reads it: `[a-z:]+`.
+pub fn is_scope(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_SCOPE_LEN && text.bytes().all(|b| b.is_ascii_lowercase() || b == b':')
+}
+
+/// `access=<token> expires=<unix seconds> scopes=<scope>[,<scope>…]`: the current access token and what it grants, as
+/// the server reads it (section 7.1). No scopes means `sources:read`. None for a token that is not base64url or is too
+/// long, or a scope that is not `[a-z:]+`: the server would ignore the line, so it is never sent.
+pub fn access_line(token: &str, expires: u64, scopes: &[String]) -> Option<String> {
     let valid = !token.is_empty() && token.len() <= MAX_ACCESS_TOKEN && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    valid.then(|| format!("access={token} expires={expires}"))
+    if !valid || scopes.len() > MAX_SCOPES || !scopes.iter().all(|scope| is_scope(scope)) {
+        return None;
+    }
+    let scopes = if scopes.is_empty() { DEFAULT_SCOPE.to_owned() } else { scopes.join(",") };
+    Some(format!("access={token} expires={expires} scopes={scopes}"))
+}
+
+/// `access=<token> expires=<unix seconds>`: the line as the first version of the contract has it, with no scopes.
+pub fn plain_access_line(token: &str, expires: u64) -> Option<String> {
+    access_line(token, expires, &[]).map(|_| format!("access={token} expires={expires}"))
+}
+
+/// The two lines that give the server an access token, in the order they are written: the plain one, then the one with
+/// `scopes=`. Two lines because the shell may run with a core that does not yet read `scopes=`: that core (lexcraft-core
+/// v1.74.0, which accepts only `access=<token> expires=<n>` and drops any other line with a warning on stderr that
+/// never carries the token) takes the first and drops the second, so it still has its token; a core that reads
+/// `scopes=` takes both, and the last, with the scopes, is the one that stands. None for what `access_line` refuses.
+pub fn access_lines(token: &str, expires: u64, scopes: &[String]) -> Option<[String; 2]> {
+    Some([plain_access_line(token, expires)?, access_line(token, expires, scopes)?])
 }
 
 /// `access=`: signed out, the server forgets the token at once.
@@ -368,6 +410,8 @@ mod tests {
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=missing"), Some(AccessReason::Missing));
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=expired"), Some(AccessReason::Expired));
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=refused\r"), Some(AccessReason::Refused));
+        assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=user"), Some(AccessReason::User));
+        assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=user\r"), Some(AccessReason::User));
         for line in [
             "LEXCRAFT_ACCESS_NEEDED",
             "LEXCRAFT_ACCESS_NEEDED reason=",
@@ -375,6 +419,12 @@ mod tests {
             "LEXCRAFT_ACCESS_NEEDED reason=missing ",
             "LEXCRAFT_ACCESS_NEEDED reason=missing extra",
             "LEXCRAFT_ACCESS_NEEDED reason=Missing",
+            "LEXCRAFT_ACCESS_NEEDED reason=User",
+            "LEXCRAFT_ACCESS_NEEDED reason=user ",
+            "LEXCRAFT_ACCESS_NEEDED reason=user extra",
+            "LEXCRAFT_ACCESS_NEEDED reason=users",
+            "LEXCRAFT_ACCESS_NEEDED reason=missing,user",
+            "[lexcraft] LEXCRAFT_ACCESS_NEEDED reason=user",
             "LEXCRAFT_ACCESS_NEEDED  reason=missing",
             " LEXCRAFT_ACCESS_NEEDED reason=missing",
             "[lexcraft] LEXCRAFT_ACCESS_NEEDED reason=missing",
@@ -385,16 +435,64 @@ mod tests {
         }
     }
 
-    /// The very lines the core's server reads (contract G-659, section 2): base64url token of at most 512 characters.
+    /// The very lines the core's server reads (contract G-659, sections 2 and 7.1): base64url token of at most 512
+    /// characters, then the scopes, comma-separated, each `[a-z:]+`.
     #[test]
     fn the_access_line_is_the_one_the_server_reads() {
-        assert_eq!(access_line("abc-DEF_123", 1_800_000_000).as_deref(), Some("access=abc-DEF_123 expires=1800000000"));
-        assert_eq!(access_line(&"a".repeat(512), 1).map(|line| line.len()), Some("access= expires=1".len() + 512));
-        assert_eq!(access_line(&"a".repeat(513), 1), None);
+        let scopes = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            access_line("abc-DEF_123", 1_800_000_000, &scopes(&["sources:read"])).as_deref(),
+            Some("access=abc-DEF_123 expires=1800000000 scopes=sources:read")
+        );
+        assert_eq!(
+            access_line("abc", 1, &scopes(&["sources:read", "community:read"])).as_deref(),
+            Some("access=abc expires=1 scopes=sources:read,community:read")
+        );
+        // No scopes at all is `sources:read` only, as the server reads a line without `scopes=`.
+        assert_eq!(access_line("abc", 1, &[]).as_deref(), Some("access=abc expires=1 scopes=sources:read"));
+        assert_eq!(access_line(&"a".repeat(512), 1, &[]).map(|line| line.len()), Some("access= expires=1 scopes=sources:read".len() + 512));
+        assert_eq!(access_line(&"a".repeat(513), 1, &[]), None);
         for token in ["", "a b", "a=b", "a+b", "a/b", "a\nb", "tökén", "a.b"] {
-            assert_eq!(access_line(token, 1), None, "{token:?}");
+            assert_eq!(access_line(token, 1, &[]), None, "{token:?}");
         }
+        // A scope the server would not read is never sent, and nothing is smuggled into the line through one.
+        for scope in ["", "Sources:read", "sources read", "sources:read,x", "a\nb", "a=b", "sources:read\r", "è", "sources_read", &"a".repeat(41)] {
+            assert_eq!(access_line("abc", 1, &scopes(&["sources:read", scope])), None, "{scope:?}");
+        }
+        // At most 8 scopes of at most 40 characters: past that the core would drop the whole line.
+        let many: Vec<String> = (0..9).map(|n| format!("a{}", ":".repeat(n))).collect();
+        assert_eq!(access_line("abc", 1, &many), None);
+        assert!(access_line("abc", 1, &many[..8]).is_some());
+        assert!(access_line("abc", 1, &[ "a".repeat(40) ]).is_some());
+        assert_eq!(access_line("abc", 1, &[ "a".repeat(41) ]), None);
         assert_eq!(SIGNED_OUT_LINE, "access=");
+    }
+
+    #[test]
+    fn a_token_is_given_in_two_lines_the_plain_one_first() {
+        let scopes = vec!["sources:read".to_owned(), "community:read".to_owned()];
+        assert_eq!(
+            access_lines("abc-DEF_1", 1_800_000_000, &scopes),
+            Some(["access=abc-DEF_1 expires=1800000000".to_owned(), "access=abc-DEF_1 expires=1800000000 scopes=sources:read,community:read".to_owned()])
+        );
+        // The first is exactly what the first version of the contract reads: `^access=([A-Za-z0-9_-]{1,512}) expires=(\d{1,15})$`.
+        let [plain, scoped] = access_lines(&"a".repeat(512), 123_456_789_012_345, &[]).unwrap();
+        assert_eq!(plain, format!("access={} expires=123456789012345", "a".repeat(512)));
+        assert!(scoped.ends_with(" scopes=sources:read") && scoped.starts_with(&plain));
+        // Nothing is sent when either line would be refused.
+        assert_eq!(access_lines("a b", 1, &[]), None);
+        assert_eq!(access_lines("abc", 1, &["Bad".to_owned()]), None);
+        assert_eq!(plain_access_line("", 1), None);
+    }
+
+    #[test]
+    fn two_lines_go_in_one_write_in_order() {
+        let sink = Sink::default();
+        let input = ServerInput::new(sink.clone());
+        input.send_lines(&["access=a expires=1", "access=a expires=1 scopes=sources:read"]).unwrap();
+        assert_eq!(String::from_utf8(sink.0.lock().unwrap().clone()).unwrap(), "access=a expires=1\naccess=a expires=1 scopes=sources:read\n");
+        input.close(Duration::from_millis(50));
+        assert_eq!(input.send_lines(&["access="]).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     /// A writer the test can read back.
