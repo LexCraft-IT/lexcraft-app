@@ -44,6 +44,8 @@ npx tauri dev                                          # the window, on this com
   account `online-refresh`), never on disk and never sent to the server; the access token lives in memory and on the
   server's stdin (`access=<token> expires=<unix>`, `access=` to sign out). One worker thread does every refresh:
   refresh tokens rotate and a reused one revokes the grant, so two refreshes at once would sign the lawyer out. The
+  The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
+  `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.

@@ -142,6 +142,37 @@ pub fn access_line(token: &str, expires: u64) -> Option<String> {
 /// `access=`: signed out, the server forgets the token at once.
 pub const SIGNED_OUT_LINE: &str = "access=";
 
+/// The environment variables that weaken Node's TLS or reroute its traffic. The server talks to LexCraft online with
+/// the lawyer's access token: if the environment this shell was started from turned certificate checks off, added a
+/// certificate authority or a proxy, that token could be read on the way. They are removed from the server's
+/// environment, on every platform (G-659, contract section 6).
+pub const NODE_TLS_VARIABLES: [&str; 4] = ["NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "NODE_OPTIONS", "NODE_USE_ENV_PROXY"];
+
+/// The command that runs the server, with its environment: what it needs, and nothing that weakens its TLS.
+fn server_command(paths: &Paths) -> Command {
+    let mut command = Command::new(&paths.node);
+    command
+        .arg(&paths.main)
+        .env("LEXCRAFT_DATA_DIR", &paths.data)
+        .env("LEXCRAFT_WEB_DIR", &paths.web)
+        .env("LEXCRAFT_PORT", PREFERRED_PORT.to_string())
+        .envs(paths.folder.iter().map(|folder| ("LEXCRAFT_FOLDER_DIR", folder.as_os_str())))
+        .current_dir(&paths.data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in NODE_TLS_VARIABLES {
+        command.env_remove(name);
+    }
+    // The server forwards to LexCraft online only where the build says so: a variable of the same name in the
+    // environment this shell was started from never turns that on.
+    match &paths.online_origin {
+        Some(origin) => command.env("LEXCRAFT_ONLINE_ORIGIN", origin),
+        None => command.env_remove("LEXCRAFT_ONLINE_ORIGIN"),
+    };
+    command
+}
+
 /// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`, and its asks for
 /// an access token (`LEXCRAFT_ACCESS_NEEDED`) to `on_needed`; both run on the thread that reads its stdout, so they
 /// must not block.
@@ -156,23 +187,7 @@ pub fn start(
     if let Some(dir) = paths.log.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut command = Command::new(&paths.node);
-    command
-        .arg(&paths.main)
-        .env("LEXCRAFT_DATA_DIR", &paths.data)
-        .env("LEXCRAFT_WEB_DIR", &paths.web)
-        .env("LEXCRAFT_PORT", PREFERRED_PORT.to_string())
-        .envs(paths.folder.iter().map(|folder| ("LEXCRAFT_FOLDER_DIR", folder.as_os_str())))
-        .current_dir(&paths.data)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // The server forwards to LexCraft online only where the build says so: a variable of the same name in the
-    // environment this shell was started from never turns that on.
-    match &paths.online_origin {
-        Some(origin) => command.env("LEXCRAFT_ONLINE_ORIGIN", origin),
-        None => command.env_remove("LEXCRAFT_ONLINE_ORIGIN"),
-    };
+    let mut command = server_command(paths);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -288,6 +303,44 @@ mod tests {
         assert_eq!(parse_ready("LEXCRAFT_READY port=47310"), None);
         assert_eq!(parse_ready("LEXCRAFT_READY port=x ready_ms=5"), None);
         assert_eq!(parse_ready("[lexcraft] LEXCRAFT_READY port=47310 ready_ms=5"), None);
+    }
+
+    fn test_paths(online_origin: Option<&str>) -> Paths {
+        Paths {
+            node: "node".into(),
+            main: "main.cjs".into(),
+            web: "web".into(),
+            data: ".".into(),
+            log: "server.log".into(),
+            folder: None,
+            online_origin: online_origin.map(str::to_owned),
+        }
+    }
+
+    /// What the command does to the child's environment: Some(value) set, None removed (not mentioned: absent).
+    fn env_of(command: &Command, name: &str) -> Option<Option<String>> {
+        command.get_envs().find(|(key, _)| *key == name).map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn the_servers_environment_never_weakens_its_tls() {
+        // The list is exactly the contract's (section 6): a change here is a change of the contract.
+        assert_eq!(NODE_TLS_VARIABLES, ["NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "NODE_OPTIONS", "NODE_USE_ENV_PROXY"]);
+        for origin in [None, Some("https://example.org")] {
+            let command = server_command(&test_paths(origin));
+            for name in NODE_TLS_VARIABLES {
+                assert_eq!(env_of(&command, name), Some(None), "{name} must be removed from the server's environment");
+            }
+        }
+    }
+
+    #[test]
+    fn the_online_origin_is_given_only_by_the_build() {
+        assert_eq!(env_of(&server_command(&test_paths(None)), "LEXCRAFT_ONLINE_ORIGIN"), Some(None));
+        assert_eq!(
+            env_of(&server_command(&test_paths(Some("https://example.org"))), "LEXCRAFT_ONLINE_ORIGIN"),
+            Some(Some("https://example.org".to_owned()))
+        );
     }
 
     #[test]
