@@ -52,10 +52,18 @@ fn main() {
             let port: ServerPort = Arc::default();
             let (on_nav, on_new) = (app.handle().clone(), app.handle().clone());
             let (nav_port, new_port) = (Arc::clone(&port), Arc::clone(&port));
-            setup_autostart(app.handle());
+            // A development run on a folder of its own (`dev_run`) leaves the computer's login items alone.
+            if dev_run().is_none() {
+                setup_autostart(app.handle());
+            }
             let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG);
             // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            let builder = match driver_browser_args() {
+                Some(args) => builder.additional_browser_args(&args),
+                None => builder,
+            };
+            builder
                 .visible(!at_login)
                 .title("LexCraft")
                 .inner_size(1280.0, 820.0)
@@ -264,7 +272,11 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     };
     let launch = key::launch_secret().map_err(|e| fail(e.to_string()))?;
     // G-629: the practices' folder, asked at first start; without it, folders stay off.
-    let folder = handle.path().app_config_dir().ok().and_then(|dir| folders::load(&dir)).or_else(|| choose_folder(handle, true));
+    let folder = match dev_run() {
+        // A development run asks nothing: its practices' folder, if any, comes from LEXCRAFT_FOLDER_DIR.
+        Some(_) => std::env::var_os("LEXCRAFT_FOLDER_DIR").map(PathBuf::from),
+        None => handle.path().app_config_dir().ok().and_then(|dir| folders::load(&dir)).or_else(|| choose_folder(handle, true)),
+    };
     let paths = sidecar::Paths { node: node_path(), main: resource(handle, "server/main.cjs")?, web: resource(handle, "web")?, data, log: log.clone(), folder };
     let notices = handle.clone();
     let on_notice = move |notice: notify::Notice| {
@@ -286,6 +298,29 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let page = Url::parse(&format!("http://127.0.0.1:{}/", server.port)).map_err(|e| fail(e.to_string()))?;
     window.navigate(page).map_err(|e| fail(e.to_string()))?;
     Ok(server)
+}
+
+/// The WebDriver's browser arguments, in a development run only (the UI smoke test, `scripts/ui-smoke.mjs`).
+/// msedgedriver turns on the WebView's remote debugging through WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, but wry always
+/// sets the WebView2 arguments itself, so the variable is not applied and the driver never attaches. In a development
+/// run they are added to wry's own defaults, which a window given arguments of its own no longer gets. A release build
+/// never reads the variable: its window is never opened to a debugger this way.
+fn driver_browser_args() -> Option<String> {
+    if !cfg!(windows) || dev_run().is_none() {
+        return None;
+    }
+    let extra = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().filter(|args| !args.trim().is_empty())?;
+    Some(format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection {extra}"))
+}
+
+/// A development run on a data folder of its own (LEXCRAFT_DATA_DIR, debug builds only): it touches nothing of the
+/// computer's own LexCraft (no login item, no question about the practices' folder). A release build never reads it.
+fn dev_run() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("LEXCRAFT_DATA_DIR").map(PathBuf::from)
+    } else {
+        None
+    }
 }
 
 /// Node, beside the shell's own executable, where Tauri puts an external binary. A development build may point
