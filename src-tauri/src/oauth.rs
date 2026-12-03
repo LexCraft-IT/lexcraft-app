@@ -113,6 +113,9 @@ pub fn parse_discovery(origin: &Origin, body: &str) -> Result<Endpoints, String>
 pub fn agent(origin: &Origin) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(origin.is_https())
+        // No proxy from the environment (HTTPS_PROXY, ALL_PROXY…): the tokens go to LexCraft's address, not through
+        // a program the environment named (contract section 6, the same reason the server's variables are removed).
+        .proxy(None)
         .max_redirects(0)
         .max_redirects_will_error(false)
         .http_status_as_error(false)
@@ -357,25 +360,38 @@ fn respond(mut stream: TcpStream, status: &str, body: &str) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Reads the head of the browser's request (up to the blank line, or the limit); None if it never comes.
-fn read_head(stream: &mut TcpStream) -> Option<String> {
+/// How long one connection may take to send its request line, from the moment it is accepted: the limit is on the
+/// connection, not on each read, so a client that sends a byte at a time cannot hold the wait for ever.
+const CONNECTION_TIME: Duration = Duration::from_secs(3);
+/// How often a read gives way to ask whether the sign-in was cancelled.
+const READ_SLICE: Duration = Duration::from_millis(100);
+
+/// Reads the head of the browser's request (up to the blank line, the limit, or `until`); None if the request line
+/// never comes whole, or the sign-in is cancelled meanwhile.
+fn read_head(stream: &mut TcpStream, until: Instant, cancelled: &dyn Fn() -> bool) -> Option<String> {
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
     while head.len() < MAX_REQUEST_HEAD && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || cancelled() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(left.min(READ_SLICE)));
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => head.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(_) => break,
         }
     }
-    (!head.is_empty()).then(|| String::from_utf8_lossy(&head).into_owned())
+    (head.contains(&b'\n')).then(|| String::from_utf8_lossy(&head).into_owned())
 }
 
 /// One connection: Some(result) when it was the callback (the first one decides, once), None for anything else.
-fn handle(mut stream: TcpStream, state: &str, issuer: &str) -> Option<Result<String, FlowError>> {
+fn handle(mut stream: TcpStream, state: &str, issuer: &str, until: Instant, cancelled: &dyn Fn() -> bool) -> Option<Result<String, FlowError>> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let head = read_head(&mut stream)?;
+    let head = read_head(&mut stream, until, cancelled)?;
     let line = head.lines().next().unwrap_or_default();
     match parse_request_line(line) {
         Incoming::NotFound => respond(stream, "404 Not Found", &page("Pagina non trovata.")),
@@ -398,6 +414,18 @@ fn handle(mut stream: TcpStream, state: &str, issuer: &str) -> Option<Result<Str
 /// `state` and `iss` are checked, an Italian page answers the browser, and the listener is done. Other requests (a
 /// favicon, a stray program) get an error page and do not end the wait. `cancelled` is asked every 50 ms.
 pub fn wait_for_callback(listener: &TcpListener, state: &str, issuer: &str, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<String, FlowError> {
+    wait_for_callback_within(listener, state, issuer, deadline, cancelled, CONNECTION_TIME)
+}
+
+/// `wait_for_callback` with the time one connection gets: that, and never past `deadline`.
+fn wait_for_callback_within(
+    listener: &TcpListener,
+    state: &str,
+    issuer: &str,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+    connection_time: Duration,
+) -> Result<String, FlowError> {
     listener.set_nonblocking(true).map_err(|e| FlowError::Failed(e.to_string()))?;
     loop {
         if cancelled() {
@@ -408,7 +436,7 @@ pub fn wait_for_callback(listener: &TcpListener, state: &str, issuer: &str, dead
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Some(result) = handle(stream, state, issuer) {
+                if let Some(result) = handle(stream, state, issuer, (Instant::now() + connection_time).min(deadline), cancelled) {
                     return result;
                 }
             }
@@ -436,8 +464,10 @@ pub struct Tokens {
 /// Why a token request did not give tokens.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenError {
-    /// `invalid_grant` or `invalid_client`: the refresh token, or the registration, is no longer any good.
+    /// `invalid_grant`: the refresh token is no longer any good.
     Invalid,
+    /// `invalid_client`: the server does not know this registration (and so no token made under it).
+    InvalidClient,
     /// The network, a 5xx, a 429, or a reply that could not be read: try again later, keep what is held.
     Transient(String),
     /// Any other refusal: the OAuth error code as words.
@@ -474,7 +504,8 @@ fn token_result(reply: Result<Reply, String>, now: u64) -> Result<Tokens, TokenE
     }
     let error = serde_json::from_str::<serde_json::Value>(&reply.body).ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(words));
     match error.as_deref() {
-        Some("invalid_grant" | "invalid_client") => Err(TokenError::Invalid),
+        Some("invalid_grant") => Err(TokenError::Invalid),
+        Some("invalid_client") => Err(TokenError::InvalidClient),
         Some(other) => Err(TokenError::Rejected(other.to_owned())),
         None => Err(TokenError::Rejected(format!("status {}", reply.status))),
     }
@@ -545,6 +576,7 @@ pub fn sign_in(
     drop(listener);
     exchange_code(agent, endpoints, client_id, &code, &verifier, &redirect_uri).map_err(|error| match error {
         TokenError::Invalid => FlowError::Rejected("invalid_grant".into()),
+        TokenError::InvalidClient => FlowError::Rejected("invalid_client".into()),
         TokenError::Transient(why) => FlowError::Failed(why),
         TokenError::Rejected(why) => FlowError::Rejected(why),
     })
@@ -756,7 +788,7 @@ pub(crate) mod tests {
     fn a_token_refusal_says_whether_the_grant_is_gone() {
         let refusal = |status: u16, body: &str| token_result(Ok(Reply { status, body: body.into() }), 0);
         assert_eq!(refusal(400, r#"{"error":"invalid_grant"}"#), Err(TokenError::Invalid));
-        assert_eq!(refusal(401, r#"{"error":"invalid_client"}"#), Err(TokenError::Invalid));
+        assert_eq!(refusal(401, r#"{"error":"invalid_client"}"#), Err(TokenError::InvalidClient));
         assert_eq!(refusal(400, r#"{"error":"invalid_target"}"#), Err(TokenError::Rejected("invalid_target".into())));
         assert_eq!(refusal(400, r#"{"error":"<b>"}"#), Err(TokenError::Rejected("unknown".into())));
         assert_eq!(refusal(400, "not json"), Err(TokenError::Rejected("status 400".into())));
@@ -846,6 +878,55 @@ pub(crate) mod tests {
         assert!(t0.elapsed() < Duration::from_secs(5));
         let error = wait_for_callback(&listener, "S", "I", soon(), &|| true).unwrap_err();
         assert_eq!(error, FlowError::Cancelled);
+    }
+
+    /// A client that sends one byte at a time, never finishing: `read` timeouts would restart at every byte.
+    fn dripping(port: u16, for_how_long: Duration) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let end = Instant::now() + for_how_long;
+            for byte in b"GET /callback?code=slow".iter().cycle() {
+                if Instant::now() >= end || stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        })
+    }
+
+    #[test]
+    fn a_slow_client_holds_the_wait_for_its_connection_time_only() {
+        let (listener, port) = listener();
+        let slow = dripping(port, Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(100));
+        let real = std::thread::spawn(move || browser(port, "GET /callback?code=real&state=S&iss=I HTTP/1.1\r\n\r\n"));
+        let t0 = Instant::now();
+        let code = wait_for_callback_within(&listener, "S", "I", soon(), &|| false, Duration::from_millis(500)).unwrap();
+        assert_eq!(code, "real");
+        assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+        real.join().unwrap();
+        drop(slow);
+    }
+
+    #[test]
+    fn a_slow_client_does_not_keep_a_cancelled_sign_in_waiting() {
+        let (listener, port) = listener();
+        let _slow = dripping(port, Duration::from_secs(8));
+        let t0 = Instant::now();
+        let cancelled = || t0.elapsed() > Duration::from_millis(400);
+        let error = wait_for_callback_within(&listener, "S", "I", soon(), &cancelled, Duration::from_secs(30)).unwrap_err();
+        assert_eq!(error, FlowError::Cancelled);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_slow_client_does_not_run_past_the_whole_deadline() {
+        let (listener, port) = listener();
+        let _slow = dripping(port, Duration::from_secs(8));
+        let t0 = Instant::now();
+        let error = wait_for_callback_within(&listener, "S", "I", Instant::now() + Duration::from_millis(600), &|| false, Duration::from_secs(30)).unwrap_err();
+        assert_eq!(error, FlowError::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 
     #[test]

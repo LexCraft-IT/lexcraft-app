@@ -400,6 +400,12 @@ impl Worker {
             }
             Event::Needed(reason) => self.needed(reason),
             Event::SignIn => {
+                if self.holds_valid_access() {
+                    // Already in: another sign-in would only put the grant at risk (see `run_sign_in`).
+                    let ui = Arc::clone(&self.ui);
+                    std::thread::spawn(move || ui.tell("Sei già collegato a LexCraft online."));
+                    return;
+                }
                 self.last_prompt = Some(Instant::now());
                 self.spawn_sign_in(false);
             }
@@ -509,6 +515,12 @@ impl Worker {
             Err(TokenError::Invalid) => {
                 let _ = self.forget_grant();
             }
+            Err(TokenError::InvalidClient) => {
+                // The server does not know this registration: neither it nor its tokens are any use, and the next
+                // sign-in registers again at once.
+                self.core.forget_client();
+                let _ = self.forget_grant();
+            }
             Err(TokenError::Transient(why)) => retry(self, &why),
             Err(TokenError::Rejected(why)) => {
                 self.core.forget_endpoints();
@@ -521,12 +533,14 @@ impl Worker {
         if self.signing_in.swap(true, Ordering::SeqCst) {
             return;
         }
+        // With a refresh token kept, the registration it was made under must outlive a sign-in that fails.
+        let keep_client = self.current_refresh().is_some();
         let (core, ui, events) = (Arc::clone(&self.core), Arc::clone(&self.ui), self.events.clone());
         let (signing_in, epoch) = (Arc::clone(&self.signing_in), Arc::clone(&self.epoch));
         let started = epoch.load(Ordering::SeqCst);
         std::thread::spawn(move || {
             let cancelled = || epoch.load(Ordering::SeqCst) != started;
-            let result = run_sign_in(&core, ui.as_ref(), asked_by_server, &cancelled);
+            let result = run_sign_in(&core, ui.as_ref(), asked_by_server, keep_client, oauth::LISTEN_TIMEOUT, &cancelled);
             signing_in.store(false, Ordering::SeqCst);
             match result {
                 Ok(tokens) => {
@@ -552,6 +566,10 @@ impl Worker {
         if epoch != self.epoch.load(Ordering::SeqCst) {
             // Signed out while the browser was open: the grant just made is given back.
             return revoke_quietly(self, &refresh);
+        }
+        // A new sign-in does not leave the old refresh token alive: it is given back before the new one is kept.
+        if let Some(old) = self.current_refresh().filter(|old| *old != refresh) {
+            revoke_quietly(self, &old);
         }
         if let Err(why) = self.core.store_refresh(&refresh) {
             eprintln!("[lexcraft] online: the keychain would not keep the refresh token: {why}");
@@ -590,15 +608,16 @@ impl Worker {
 }
 
 /// The sign-in up to its tokens: the confirmation, discovery, this device's registration, the browser. The
-/// registration is dropped when the browser never came back or LexCraft refused, so the next try registers again.
-fn run_sign_in(core: &Core, ui: &dyn Ui, asked_by_server: bool, cancelled: &dyn Fn() -> bool) -> Result<Tokens, FlowError> {
+/// registration is dropped when the browser never came back or LexCraft refused, so the next try registers again;
+/// but not with `keep_client`, when a refresh token made under it is kept (dropping it would strand that grant).
+fn run_sign_in(core: &Core, ui: &dyn Ui, asked_by_server: bool, keep_client: bool, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<Tokens, FlowError> {
     if !ui.confirm_sign_in(asked_by_server) {
         return Err(FlowError::Cancelled);
     }
     let endpoints = core.endpoints().map_err(FlowError::Failed)?;
     let client_id = core.client_id(&endpoints).map_err(FlowError::Failed)?;
-    let result = oauth::sign_in(&core.agent, &endpoints, &client_id, &|url| ui.open_browser(url), oauth::LISTEN_TIMEOUT, cancelled);
-    if matches!(result, Err(FlowError::TimedOut | FlowError::Rejected(_))) {
+    let result = oauth::sign_in(&core.agent, &endpoints, &client_id, &|url| ui.open_browser(url), timeout, cancelled);
+    if !keep_client && matches!(result, Err(FlowError::TimedOut | FlowError::Rejected(_))) {
         core.forget_client();
     }
     result
@@ -702,14 +721,17 @@ mod tests {
     struct FakeUi {
         confirmed: AtomicUsize,
         said: Mutex<Vec<String>>,
+        /// Whether the lawyer answers «Apri il browser» (default: «Annulla»).
+        agree: bool,
     }
     impl Ui for FakeUi {
         fn confirm_sign_in(&self, _: bool) -> bool {
             self.confirmed.fetch_add(1, Ordering::SeqCst);
-            false // the lawyer answers «Annulla»
+            self.agree
         }
         fn open_browser(&self, _: &str) -> Result<(), String> {
-            Err("not in tests".into())
+            // The browser opens and nothing ever comes back from it.
+            if self.agree { Ok(()) } else { Err("not in tests".into()) }
         }
         fn tell(&self, message: &str) {
             self.said.lock().unwrap().push(message.to_owned());
@@ -946,6 +968,79 @@ mod tests {
         let requests = rig.requests();
         let revoke = requests.iter().find(|(line, _)| line.starts_with("POST /oauth/revoke")).unwrap();
         assert_eq!(form_value(&revoke.1, "token").as_deref(), Some("LATE"));
+    }
+
+    #[test]
+    fn a_second_sign_in_that_fails_does_not_strand_the_grant_it_leaves() {
+        for (keep_client, registration_stays) in [(true, true), (false, false)] {
+            let rig = Rig::new(vec![], Some("KEPT"), true);
+            let ui = FakeUi { agree: true, ..FakeUi::default() };
+            let error = run_sign_in(&rig.worker.core, &ui, false, keep_client, Duration::from_millis(200), &|| false).unwrap_err();
+            assert_eq!(error, FlowError::TimedOut);
+            assert_eq!(rig.worker.core.stored_client_id().is_some(), registration_stays, "keep_client={keep_client}");
+        }
+    }
+
+    #[test]
+    fn signing_in_again_while_in_says_so_and_renewal_goes_on() {
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
+        rig.attach();
+        // The lawyer is in; the menu item says so instead of starting another sign-in.
+        rig.worker.handle(Event::SignIn);
+        wait_until("the message", || !rig.ui.said.lock().unwrap().is_empty());
+        assert_eq!(rig.ui.said.lock().unwrap()[0], "Sei già collegato a LexCraft online.");
+        assert_eq!(rig.ui.confirmed.load(Ordering::SeqCst), 0);
+        assert!(!rig.worker.signing_in.load(Ordering::SeqCst));
+        // The registration is still there, so the next renewal works.
+        rig.worker.access = None;
+        rig.worker.renew_at = None;
+        rig.worker.handle(Event::Needed(AccessReason::Expired));
+        assert_eq!(rig.kept().as_deref(), Some("NEW"));
+    }
+
+    #[test]
+    fn a_new_sign_in_gives_back_the_refresh_token_it_replaces() {
+        let mut rig = Rig::new(vec![("POST", "/oauth/revoke", 200, "{}".into())], Some("OLD"), true);
+        let tokens = Tokens { access: "ACC-2".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600 };
+        rig.worker.handle(Event::Granted(tokens, 0));
+        let requests = rig.requests();
+        let revoke = requests.iter().find(|(line, _)| line.starts_with("POST /oauth/revoke")).unwrap();
+        assert_eq!(form_value(&revoke.1, "token").as_deref(), Some("OLD"));
+        assert_eq!(rig.kept().as_deref(), Some("FRESH"));
+    }
+
+    #[test]
+    fn an_unknown_registration_is_dropped_with_its_grant() {
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 401, r#"{"error":"invalid_client"}"#.into())], Some("OLD"), true);
+        rig.attach();
+        assert_eq!(rig.kept(), None);
+        assert_eq!(rig.worker.core.stored_client_id(), None, "the next sign-in registers again at once");
+        assert_eq!(rig.sink.text(), "access=\n");
+    }
+
+    /// The keychain that will not keep a rotated refresh token: it is held in memory, used for the next renewal, and
+    /// handed back to the keychain as soon as it will take it.
+    #[test]
+    fn a_refresh_token_the_keychain_would_not_keep_is_held_in_memory() {
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], None, true);
+        rig.worker.unsaved_refresh = Some("OLD".into());
+        // The first keychain operation of the renewal is the write of the rotated token: make it fail, once.
+        let credential = rig.worker.core.refresh_entry.as_any().downcast_ref::<keyring_core::mock::Cred>().unwrap();
+        credential.set_error(KeyringError::NoStorageAccess("denied".into()));
+        rig.attach();
+        assert_eq!(rig.worker.unsaved_refresh.as_deref(), Some("NEW"));
+        assert_eq!(rig.kept(), None, "nothing reached the keychain");
+        assert!(rig.sink.text().starts_with("access=ACC-1 expires="), "the session goes on");
+        // Next renewal: the memory's token is the one presented, and this time the keychain keeps the new one.
+        rig.worker.handle(Event::Needed(AccessReason::Refused));
+        rig.worker.last_refresh = None;
+        rig.worker.access = None;
+        rig.worker.handle(Event::Needed(AccessReason::Refused));
+        let requests = rig.requests();
+        let calls: Vec<_> = requests.iter().filter(|(l, _)| l.starts_with("POST /oauth/token")).collect();
+        assert_eq!(form_value(&calls[1].1, "refresh_token").as_deref(), Some("NEW"));
+        assert_eq!(rig.worker.unsaved_refresh, None);
+        assert_eq!(rig.kept().as_deref(), Some("NEW"));
     }
 
     #[test]
