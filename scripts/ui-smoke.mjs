@@ -23,6 +23,8 @@ const app = path.join(root, 'src-tauri/target/debug', windows ? 'lexcraft.exe' :
 const work = mkdtempSync(path.join(tmpdir(), 'lexcraft-ui-smoke-'));
 const keyService = `it.lexcraft.app.ui-smoke-${randomBytes(6).toString('hex')}`;
 const DRIVER = 'http://127.0.0.1:4444';
+/** G-618's cap, in private bytes, with the window open and used. */
+const MEMORY_CAP_MB = 450;
 
 let passed = 0;
 let failed = 0;
@@ -143,13 +145,18 @@ try {
       let workingTotal = 0;
       for (const row of rows) {
         const [name, kind, priv, ws] = row.split('|');
+        // The test's own Node (this script) is not the app's: the app's server is the bundled node-<triple>.exe.
+        if (name.toLowerCase() === 'node.exe') continue;
         privateTotal += Number(priv) || 0;
         workingTotal += Number(ws) || 0;
         console.log(`# memory ${label}: ${name} ${kind} private=${priv} MB working=${ws} MB`);
       }
-      console.log(`# memory ${label}: total private=${privateTotal} MB working=${workingTotal} MB (${rows.length} processes)`);
+      console.log(`# memory ${label}: total private=${privateTotal} MB working=${workingTotal} MB`);
+      return privateTotal;
     };
-    measure('open');
+    const open = measure('open');
+    // G-618: the cap is read on private bytes, with the window open and used (450 MB; 500 once the MCP ships).
+    check(`the app holds at most ${MEMORY_CAP_MB} MB of private memory with the window open and used`, open > 0 && open <= MEMORY_CAP_MB, `${open} MB`);
     try {
       await wd('POST', `/session/${session}/window/minimize`, {});
       await sleep(20_000);
