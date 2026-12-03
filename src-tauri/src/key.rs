@@ -51,13 +51,30 @@ pub fn use_system_store() -> Result<(), KeyError> {
 
 /// The keychain entry of the database key.
 pub fn key_entry(service: &str) -> Result<Entry, KeyError> {
+    entry(service, ACCOUNT)
+}
+
+/// A keychain entry of the app, whatever it holds (the database key; the online sign-in's refresh token). On Windows
+/// with Local persistence, so that no secret roams with a profile.
+pub fn entry(service: &str, account: &str) -> Result<Entry, KeyError> {
     #[cfg(target_os = "windows")]
     {
         let modifiers = std::collections::HashMap::from([("persistence", "Local")]);
-        return Ok(Entry::new_with_modifiers(service, ACCOUNT, &modifiers)?);
+        return Ok(Entry::new_with_modifiers(service, account, &modifiers)?);
     }
     #[cfg(not(target_os = "windows"))]
-    Ok(Entry::new(service, ACCOUNT)?)
+    Ok(Entry::new(service, account)?)
+}
+
+/// The keychain service: the app's identifier. A development build may name one of its own (LEXCRAFT_KEY_SERVICE) so
+/// that a trial run never touches the computer's own LexCraft items; a release build never reads it.
+pub fn service_name() -> String {
+    if cfg!(debug_assertions) {
+        if let Ok(name) = std::env::var("LEXCRAFT_KEY_SERVICE") {
+            return name;
+        }
+    }
+    SERVICE.to_owned()
 }
 
 /// The database key: the one kept, or a new one when there is neither a key nor a data file yet.
@@ -82,6 +99,11 @@ pub fn new_key() -> Result<String, KeyError> {
 
 /// A new launch secret: 32 random bytes, base64url without padding (43 characters, the core's `LAUNCH_SECRET`).
 pub fn launch_secret() -> Result<String, KeyError> {
+    random_urlsafe()
+}
+
+/// 32 random bytes as base64url without padding: a launch secret, a PKCE verifier, an OAuth `state`.
+pub fn random_urlsafe() -> Result<String, KeyError> {
     Ok(base64url(&random_bytes()?))
 }
 
@@ -100,7 +122,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn base64url(bytes: &[u8]) -> String {
+pub fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

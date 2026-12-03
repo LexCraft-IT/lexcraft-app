@@ -5,14 +5,16 @@
 mod folders;
 mod key;
 mod notify;
+mod oauth;
+mod online;
 mod sidecar;
 mod window;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, Wry, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
@@ -24,10 +26,16 @@ const AUTOSTART_MENU_ID: &str = "autostart";
 const QUIT_MENU_ID: &str = "quit";
 const SHOW_MENU_ID: &str = "show";
 const FOLDER_MENU_ID: &str = "practice-folder";
+const SIGN_IN_MENU_ID: &str = "online-sign-in";
+const SIGN_OUT_MENU_ID: &str = "online-sign-out";
 
 /// The running server.
 #[derive(Default)]
 struct Running(Mutex<Option<sidecar::Server>>);
+
+/// The online sign-in (G-659), once the shell has started it: only in a build that has an online origin.
+#[derive(Default)]
+struct OnlineSlot(OnceLock<online::Online>);
 
 /// The server's port once READY: the only origin, beside the starting page, the window may show.
 type ServerPort = Arc<Mutex<Option<u16>>>;
@@ -48,14 +56,12 @@ fn main() {
             }
         })
         .manage(Running::default())
+        .manage(OnlineSlot::default())
         .setup(|app| {
             let port: ServerPort = Arc::default();
             let (on_nav, on_new) = (app.handle().clone(), app.handle().clone());
             let (nav_port, new_port) = (Arc::clone(&port), Arc::clone(&port));
-            // A development run on a folder of its own (`dev_run`) leaves the computer's login items alone.
-            if dev_run().is_none() {
-                setup_autostart(app.handle());
-            }
+            setup_menu(app.handle());
             let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG);
             // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
@@ -109,8 +115,9 @@ fn show_window(handle: &AppHandle) {
 /// The default is set once (a marker in the app's config folder); afterwards the menu item is the lawyer's choice.
 /// The login item names the app's path: it is written again at each start, so it follows the app when it moves (out
 /// of a disk image into Applications, or after an update). An app run from where it cannot stay (`unsettled`) never
-/// writes one, nor sets the default: that waits for the app's own place.
-fn setup_autostart(handle: &AppHandle) {
+/// writes one, nor sets the default: that waits for the app's own place. Returns whether the app is settled, and
+/// whether the login item is on.
+fn setup_autostart(handle: &AppHandle) -> (bool, bool) {
     let launcher = handle.autolaunch();
     let settled = std::env::current_exe().map(|exe| !unsettled(&exe)).unwrap_or(false);
     if settled {
@@ -126,14 +133,39 @@ fn setup_autostart(handle: &AppHandle) {
             let _ = launcher.enable();
         }
     }
-    let enabled = launcher.is_enabled().unwrap_or(false);
+    (settled, launcher.is_enabled().unwrap_or(false))
+}
+
+/// The «Impostazioni» menu and the handler of the app menu and the tray's. A development run on a folder of its own
+/// (`dev_run`) leaves the computer's login items and practices' folder alone, so it has neither of those two items.
+/// The sign-in items exist only in a build with an online origin.
+fn setup_menu(handle: &AppHandle) {
+    let dev = dev_run().is_some();
+    let autostart = if dev { None } else { Some(setup_autostart(handle)) };
+    let online = online::build_origin().is_some();
     let menu = Menu::default(handle).and_then(|menu| {
         // From a disk image the item stays as it is and cannot be changed: it would name a path that goes with the image.
-        let item = CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", settled, enabled, None::<&str>)?;
-        let folder = MenuItem::with_id(handle, FOLDER_MENU_ID, "Cartella delle pratiche…", true, None::<&str>)?;
+        let autostart_item = autostart
+            .map(|(settled, enabled)| CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", settled, enabled, None::<&str>))
+            .transpose()?;
+        let folder = (!dev).then(|| MenuItem::with_id(handle, FOLDER_MENU_ID, "Cartella delle pratiche…", true, None::<&str>)).transpose()?;
+        let sign_in = online.then(|| MenuItem::with_id(handle, SIGN_IN_MENU_ID, "Accedi a LexCraft online…", true, None::<&str>)).transpose()?;
+        let sign_out = online.then(|| MenuItem::with_id(handle, SIGN_OUT_MENU_ID, "Esci da LexCraft online", true, None::<&str>)).transpose()?;
         let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
         let separator = PredefinedMenuItem::separator(handle)?;
-        let settings = Submenu::with_items(handle, "Impostazioni", true, &[&item, &folder, &separator, &quit])?;
+        let mut entries: Vec<&dyn IsMenuItem<Wry>> = Vec::new();
+        if let Some(item) = &autostart_item {
+            entries.push(item);
+        }
+        if let Some(item) = &folder {
+            entries.push(item);
+        }
+        for item in [&sign_in, &sign_out].into_iter().flatten() {
+            entries.push(item);
+        }
+        entries.push(&separator);
+        entries.push(&quit);
+        let settings = Submenu::with_items(handle, "Impostazioni", true, &entries)?;
         menu.append(&settings)?;
         Ok(menu)
     });
@@ -158,6 +190,17 @@ fn setup_autostart(handle: &AppHandle) {
                         .blocking_show();
                 }
             });
+        }
+        // The sign-in's work, its dialogs included, is the online worker's: this only hands it the request.
+        SIGN_IN_MENU_ID => {
+            if let Some(online) = app.state::<OnlineSlot>().0.get() {
+                online.sign_in();
+            }
+        }
+        SIGN_OUT_MENU_ID => {
+            if let Some(online) = app.state::<OnlineSlot>().0.get() {
+                online.sign_out();
+            }
         }
         // The server stops at RunEvent::Exit.
         QUIT_MENU_ID => app.exit(0),
@@ -251,15 +294,10 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     };
     // The local folder, never the roaming one on Windows: a SQLite file must not roam with a profile.
     let mut data = handle.path().app_local_data_dir().map_err(|e| fail(e.to_string()))?;
-    let mut service = key::SERVICE.to_owned();
     // A development build may run on a data folder and a keychain item of its own; a release build never reads these.
-    if cfg!(debug_assertions) {
-        if let Some(dir) = std::env::var_os("LEXCRAFT_DATA_DIR") {
-            data = PathBuf::from(dir);
-        }
-        if let Ok(name) = std::env::var("LEXCRAFT_KEY_SERVICE") {
-            service = name;
-        }
+    let service = key::service_name();
+    if let Some(dir) = dev_run() {
+        data = dir;
     }
     key::use_system_store().map_err(|e| fail(e.to_string()))?;
     let entry = key::key_entry(&service).map_err(|e| fail(e.to_string()))?;
@@ -277,12 +315,31 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         Some(_) => std::env::var_os("LEXCRAFT_FOLDER_DIR").map(PathBuf::from),
         None => handle.path().app_config_dir().ok().and_then(|dir| folders::load(&dir)).or_else(|| choose_folder(handle, true)),
     };
-    let paths = sidecar::Paths { node: node_path(), main: resource(handle, "server/main.cjs")?, web: resource(handle, "web")?, data, log: log.clone(), folder };
+    // G-659: the account for the sources, in a build that has LexCraft online's origin; without it, or if it cannot start,
+    // the server is given no origin and never forwards.
+    let online = start_online(handle, &service);
+    let online_origin = online.as_ref().map(|(origin, _)| origin.as_str().to_owned());
+    let online = online.map(|(_, online)| online);
+    let paths = sidecar::Paths {
+        node: node_path(),
+        main: resource(handle, "server/main.cjs")?,
+        web: resource(handle, "web")?,
+        data,
+        log: log.clone(),
+        folder,
+        online_origin,
+    };
     let notices = handle.clone();
     let on_notice = move |notice: notify::Notice| {
         let _ = notices.notification().builder().title("LexCraft").body(notice.text).show();
     };
-    let server = match sidecar::start(&paths, &key, &launch, on_notice) {
+    let asking = online.clone();
+    let on_needed = move |reason: sidecar::AccessReason| {
+        if let Some(online) = &asking {
+            online.needed(reason);
+        }
+    };
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
@@ -290,6 +347,9 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         Err(sidecar::StartError::Exited { code, stderr }) => return Err(fail(format!("the server exited ({code:?}) before READY: {stderr}"))),
         Err(error) => return Err(fail(format!("{error:?}"))),
     };
+    if let Some(online) = &online {
+        online.attach(server.input());
+    }
     let window = handle.get_webview_window("main").ok_or_else(|| fail("no main window".into()))?;
     for (name, value) in window::exchange(server.port, &launch).map_err(fail)? {
         window.set_cookie(window::window_cookie(name, value)).map_err(|e| fail(e.to_string()))?;
@@ -298,6 +358,23 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let page = Url::parse(&format!("http://127.0.0.1:{}/", server.port)).map_err(|e| fail(e.to_string()))?;
     window.navigate(page).map_err(|e| fail(e.to_string()))?;
     Ok(server)
+}
+
+/// The online sign-in, if this build has an origin and the keychain and config folder are there. Also placed in the
+/// slot the menu reads. A development run keeps its registration in its own data folder, not the computer's.
+fn start_online(handle: &AppHandle, service: &str) -> Option<(oauth::Origin, online::Online)> {
+    let origin = online::build_origin()?;
+    let config = dev_run().or_else(|| handle.path().app_config_dir().ok())?;
+    match online::Online::start(handle, origin.clone(), service, config) {
+        Ok(online) => {
+            let _ = handle.state::<OnlineSlot>().0.set(online.clone());
+            Some((origin, online))
+        }
+        Err(why) => {
+            eprintln!("[lexcraft] online: {why}");
+            None
+        }
+    }
 }
 
 /// The WebDriver's browser arguments, in a development run only (the UI smoke test, `scripts/ui-smoke.mjs`).

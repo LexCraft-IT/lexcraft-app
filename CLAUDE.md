@@ -8,7 +8,7 @@ The people who develop here are lawyers first: say plainly when a change carries
 
 | Path | What |
 |---|---|
-| `src-tauri/` | the Rust shell (Tauri, pinned exactly in `Cargo.toml` and `Cargo.lock`) |
+| `src-tauri/` | the Rust shell (Tauri, pinned exactly in `Cargo.toml` and `Cargo.lock`); `oauth.rs` and `online.rs` are the sign-in to LexCraft online |
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
@@ -36,6 +36,15 @@ npx tauri dev                                          # the window, on this com
   origin, and external links open in the system browser (lexcraft-core's spec §6: cookies ignore ports).
 - **Secrets.** The database key lives in the system's keychain (macOS) or Credential Manager (Windows) and is
   written only to the local server's stdin, with the launch secret. Never to a file, a log or the environment.
+- **The online account (G-659)** reaches the public sources only; practice data never goes through it. It exists only
+  in a build given `LEXCRAFT_ONLINE_ORIGIN` (an https origin, at build time: `LEXCRAFT_ONLINE_ORIGIN=https://…
+  cargo build`); without it there is no menu item and the server is started without the variable, so it never forwards.
+  The sign-in runs in the system browser (OAuth, PKCE S256, a loopback listener on 127.0.0.1 that answers one
+  `GET /callback` and checks `state` and `iss`). The refresh token lives in the keychain (the database key's service,
+  account `online-refresh`), never on disk and never sent to the server; the access token lives in memory and on the
+  server's stdin (`access=<token> expires=<unix>`, `access=` to sign out). One worker thread does every refresh:
+  refresh tokens rotate and a reused one revokes the grant, so two refreshes at once would sign the lawyer out. The
+  contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
 - **No client data, no signing material** in the repository. Signing arrives with M5 (G-655).
