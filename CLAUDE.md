@@ -47,9 +47,10 @@ npx tauri dev                                          # the window, on this com
   The sign-in starts from the page too (G-659, contract section 7): the web's «Collega» makes the local server write
   `LEXCRAFT_ACCESS_NEEDED reason=user`, and the shell opens the browser at once, with no native dialog (the menu item
   keeps its dialog); one sign-in at a time, at most one start per 2 s. The browser ends on a LexCraft page (fixed
-  Italian text, nothing of the request reflected, its own CSP) that is shown only after the code's exchange, «Fatto»
-  or «Accesso non riuscito» as it went, and, when the token arrives, the window comes to the
-  front. A token is written as two lines, `access=<t> expires=<n>` then the same with ` scopes=a,b` (`sources:read` when
+  Italian text, nothing of the request reflected, its own CSP) that is shown only once the tokens are kept (the code's
+  exchange, the keychain, the sign-in still standing), «Fatto» or «Accesso non riuscito» as it went; the page's
+  «Collega» again, while the sign-in is open, opens the same authorize address again (the lawyer closed the tab). When
+  the token arrives the window comes to the front. A token is written as two lines, `access=<t> expires=<n>` then the same with ` scopes=a,b` (`sources:read` when
   the reply names none): a core that does not read `scopes=` (v1.74.0) keeps the first and drops the second.
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The

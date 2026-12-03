@@ -448,8 +448,13 @@ impl Pending {
         &self.code
     }
 
-    /// Answers the browser: «Fatto» if the exchange gave tokens, else «Accesso non riuscito» with the plain `reason`
-    /// (fixed words, never what the request or LexCraft said).
+    #[cfg(test)]
+    pub(crate) fn from_stream(code: &str, stream: TcpStream) -> Pending {
+        Pending { code: code.to_owned(), stream }
+    }
+
+    /// Answers the browser: «Fatto» if the sign-in is done, else «Accesso non riuscito» with the plain `reason` (fixed
+    /// words, never what the request or LexCraft said).
     pub fn answer(self, outcome: Result<(), &str>) {
         match outcome {
             Ok(()) => respond(self.stream, "200 OK", &done_page()),
@@ -663,8 +668,19 @@ pub fn revoke(agent: &ureq::Agent, endpoints: &Endpoints, client_id: &str, refre
 // The whole sign-in
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// A sign-in that got its tokens, and the browser still waiting for its answer: the caller answers it
+/// (`Pending::answer`) once it has kept the tokens, so that «Fatto» is never said for a sign-in that did not hold.
+#[derive(Debug)]
+pub struct Signed {
+    pub tokens: Tokens,
+    pub browser: Pending,
+}
+
 /// The sign-in once the lawyer has confirmed: listener, authorize address, browser, callback, code exchange. `open`
-/// opens an address in the system browser; `cancelled` ends the wait. Nothing is kept here: the tokens go back.
+/// opens an address in the system browser (it is given the same address again if the caller asks to bring the tab back,
+/// so the caller keeps it while the listener lives); `listening_over` is called when the listener is closed, right
+/// after the callback; `cancelled` ends the wait. Nothing is kept here: the tokens go back, with the browser's open
+/// connection when the exchange succeeded (a failed exchange is answered here, «Accesso non riuscito»).
 pub fn sign_in(
     agent: &ureq::Agent,
     endpoints: &Endpoints,
@@ -672,7 +688,8 @@ pub fn sign_in(
     open: &dyn Fn(&str) -> Result<(), String>,
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Tokens, FlowError> {
+    listening_over: &dyn Fn(),
+) -> Result<Signed, FlowError> {
     let random = |what: &str| crate::key::random_urlsafe().map_err(|e| FlowError::Failed(format!("{what}: {e}")));
     let verifier = random("verifier")?;
     let state = random("state")?;
@@ -684,20 +701,25 @@ pub fn sign_in(
     let pending = wait_for_callback(&listener, &state, &endpoints.issuer, Instant::now() + timeout, cancelled)?;
     // One callback only: nothing else is accepted from here on, while the browser waits for its answer.
     drop(listener);
+    listening_over();
     let tokens = exchange_code(agent, endpoints, client_id, pending.code(), &verifier, &redirect_uri);
-    // The browser is told «Fatto» only now that the sign-in is done, and what went wrong in plain, fixed words. It
-    // waited at most the token endpoint's timeout.
-    pending.answer(match &tokens {
-        Ok(_) => Ok(()),
-        Err(TokenError::Transient(_)) => Err("Non riesco a raggiungere LexCraft online."),
-        Err(_) => Err("LexCraft non ha accettato l'accesso."),
-    });
-    tokens.map_err(|error| match error {
-        TokenError::Invalid => FlowError::Rejected("invalid_grant".into()),
-        TokenError::InvalidClient => FlowError::Rejected("invalid_client".into()),
-        TokenError::Transient(why) => FlowError::Failed(why),
-        TokenError::Rejected(why) => FlowError::Rejected(why),
-    })
+    // A refused exchange is told to the browser now, in plain, fixed words (it waited at most the token endpoint's
+    // timeout). A good one is not: «Fatto» waits for the caller to have kept the tokens.
+    match tokens {
+        Ok(tokens) => Ok(Signed { tokens, browser: pending }),
+        Err(error) => {
+            pending.answer(Err(match &error {
+                TokenError::Transient(_) => "Non riesco a raggiungere LexCraft online.",
+                _ => "LexCraft non ha accettato l'accesso.",
+            }));
+            Err(match error {
+                TokenError::Invalid => FlowError::Rejected("invalid_grant".into()),
+                TokenError::InvalidClient => FlowError::Rejected("invalid_client".into()),
+                TokenError::Transient(why) => FlowError::Failed(why),
+                TokenError::Rejected(why) => FlowError::Rejected(why),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1280,7 +1302,13 @@ pub(crate) mod tests {
             });
             Ok(())
         };
-        let tokens = sign_in(&agent, &eps, "cid", &open, Duration::from_secs(10), &|| false).unwrap();
+        let over = std::sync::atomic::AtomicUsize::new(0);
+        let listening_over = || {
+            over.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        let Signed { tokens, browser } = sign_in(&agent, &eps, "cid", &open, Duration::from_secs(10), &|| false, &listening_over).unwrap();
+        assert_eq!(over.load(std::sync::atomic::Ordering::SeqCst), 1, "the caller is told once that the listener is closed");
+        browser.answer(Ok(()));
         assert_eq!(tokens.access, "ACC_tok-1");
         assert_eq!(tokens.refresh.as_deref(), Some("REF.tok"));
         assert!(tokens.expires_at > now_unix() + 590);
@@ -1324,7 +1352,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_browser_hears_fatto_only_after_the_exchange_succeeded() {
+    fn the_browser_waits_for_the_caller_and_hears_fatto_only_when_told() {
         // A token endpoint that takes its time: the browser must still be waiting while it thinks.
         let token = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = token.local_addr().unwrap().port();
@@ -1343,8 +1371,13 @@ pub(crate) mod tests {
         let base = format!("http://127.0.0.1:{port}");
         let answers: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
         let open = returning_browser(base.clone(), std::sync::Arc::clone(&answers), std::sync::Arc::clone(&exchanged));
-        let tokens = sign_in(&agent(&Origin::loopback(port)), &endpoints(&base), "cid", &open, Duration::from_secs(10), &|| false).unwrap();
+        let Signed { tokens, browser } =
+            sign_in(&agent(&Origin::loopback(port)), &endpoints(&base), "cid", &open, Duration::from_secs(10), &|| false, &|| ()).unwrap();
         assert_eq!(tokens.access, "ACC");
+        // The exchange is over and the tokens are in hand, but the caller has not kept them yet: the browser still waits.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(answers.lock().unwrap().is_empty(), "«Fatto» before the caller said so");
+        browser.answer(Ok(()));
         wait_until_answered(&answers);
         let answers = answers.lock().unwrap();
         assert_eq!(answers.len(), 1);
@@ -1377,7 +1410,7 @@ pub(crate) mod tests {
             let base = format!("http://127.0.0.1:{}", stub.port);
             let answers: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
             let open = returning_browser(base.clone(), std::sync::Arc::clone(&answers), Default::default());
-            let result = sign_in(&agent(&Origin::loopback(stub.port)), &endpoints(&base), "cid", &open, Duration::from_secs(10), &|| false);
+            let result = sign_in(&agent(&Origin::loopback(stub.port)), &endpoints(&base), "cid", &open, Duration::from_secs(10), &|| false, &|| ());
             assert!(result.is_err(), "{status} {body}");
             wait_until_answered(&answers);
             let answers = answers.lock().unwrap();
@@ -1403,7 +1436,7 @@ pub(crate) mod tests {
             });
             Ok(())
         };
-        let error = sign_in(&agent(&origin), &eps, "cid", &open, Duration::from_secs(10), &|| false).unwrap_err();
+        let error = sign_in(&agent(&origin), &eps, "cid", &open, Duration::from_secs(10), &|| false, &|| ()).unwrap_err();
         assert!(matches!(error, FlowError::Mismatch(_)), "{error:?}");
         assert!(stub.seen.lock().unwrap().is_empty());
     }
