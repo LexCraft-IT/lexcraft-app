@@ -16,6 +16,7 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
 | `scripts/build-resources.mjs` | the core's `build:local` and the web's build, into `src-tauri/resources/` |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
+| `src-tauri/src/updater.rs`, `.github/workflows/release.yml`, `scripts/updater-manifest.mjs` | automatic updates (G-673): `docs/plans/updater.md` |
 
 The server and the web are never written here: they come from lexcraft-core and lexcraft-web at a release tag.
 
@@ -34,6 +35,10 @@ npx tauri dev                                          # the window, on this com
 - **The page at `http://127.0.0.1` gets no capability**: no IPC, no plugin, nothing under `remote`.
   `scripts/tests/capabilities.test.mjs` fails otherwise. The window never navigates off the local server's exact
   origin, and external links open in the system browser (lexcraft-core's spec §6: cookies ignore ports).
+- **Updates (G-673)** exist only in a build of the release workflow (`LEXCRAFT_UPDATES=1`), on a tag from `main`.
+  The updater's private key is a secret of the GitHub environment `updater`; only its public key is in
+  `tauri.conf.json`. Nothing is installed without the lawyer's click. `scripts/tests/updater.test.mjs` holds the
+  configuration and the workflow to `docs/plans/updater.md`.
 - **Secrets.** The database key lives in the system's keychain (macOS) or Credential Manager (Windows) and is
   written only to the local server's stdin, with the launch secret. Never to a file, a log or the environment.
 - **The online account (G-659)** reaches the public sources only; practice data never goes through it. It exists only
