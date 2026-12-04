@@ -8,6 +8,7 @@ mod notify;
 mod oauth;
 mod online;
 mod sidecar;
+mod updater;
 mod window;
 
 use std::path::PathBuf;
@@ -37,6 +38,15 @@ struct Running(Mutex<Option<sidecar::Server>>);
 #[derive(Default)]
 struct OnlineSlot(OnceLock<online::Online>);
 
+/// The tray's menu (Windows), kept so that the updater can add its item there too.
+#[derive(Default)]
+struct TrayMenu(Mutex<Option<Menu<Wry>>>);
+
+/// The tray's menu, if there is one.
+pub(crate) fn tray_menu(handle: &AppHandle) -> Option<Menu<Wry>> {
+    handle.state::<TrayMenu>().0.lock().unwrap().clone()
+}
+
 /// The server's port once READY: the only origin, beside the starting page, the window may show.
 type ServerPort = Arc<Mutex<Option<u16>>>;
 
@@ -47,7 +57,10 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])));
+    // G-673: only a release made by the release workflow updates itself (updater::enabled).
+    let app = if updater::enabled() { app.plugin(tauri_plugin_updater::Builder::new().build()) } else { app };
+    let app = app
         // G-658: closing the window only hides it; the app keeps running for the alerts. «Esci» quits.
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -57,12 +70,21 @@ fn main() {
         })
         .manage(Running::default())
         .manage(OnlineSlot::default())
+        .manage(updater::Pending::default())
+        .manage(TrayMenu::default())
         .setup(|app| {
             let port: ServerPort = Arc::default();
             let (on_nav, on_new) = (app.handle().clone(), app.handle().clone());
             let (nav_port, new_port) = (Arc::clone(&port), Arc::clone(&port));
             setup_menu(app.handle());
-            let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG);
+            // Never from a disk image or a translocated copy: the install could not replace it.
+            let settled = std::env::current_exe().map(|exe| !unsettled(&exe)).unwrap_or(false);
+            if updater::enabled() && dev_run().is_none() && settled {
+                updater::start(app.handle(), stop_server);
+            }
+            // After an update the lawyer asked for, the window opens even in a session started at login (G-673).
+            let after_update = updater::take_show_marker(app.handle());
+            let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG) && !after_update;
             // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
             let builder = match driver_browser_args() {
@@ -91,16 +113,20 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("LexCraft could not start");
     app.run(|handle, event| match event {
-        RunEvent::Exit => {
-            if let Some(server) = handle.state::<Running>().0.lock().unwrap().take() {
-                server.stop();
-            }
-        }
+        RunEvent::Exit => stop_server(handle),
         // The Dock icon of an app started at login, with its window hidden.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_window(handle),
         _ => {}
     });
+}
+
+/// Stops the local server and waits for it (stdin closed, then a grace period): at exit, and before an update
+/// replaces the app (updater.rs). Idempotent.
+pub(crate) fn stop_server(handle: &AppHandle) {
+    if let Some(server) = handle.state::<Running>().0.lock().unwrap().take() {
+        server.stop();
+    }
 }
 
 fn show_window(handle: &AppHandle) {
@@ -165,7 +191,7 @@ fn setup_menu(handle: &AppHandle) {
         }
         entries.push(&separator);
         entries.push(&quit);
-        let settings = Submenu::with_items(handle, "Impostazioni", true, &entries)?;
+        let settings = Submenu::with_id_and_items(handle, updater::SETTINGS_MENU_ID, "Impostazioni", true, &entries)?;
         menu.append(&settings)?;
         Ok(menu)
     });
@@ -204,6 +230,7 @@ fn setup_menu(handle: &AppHandle) {
         }
         // The server stops at RunEvent::Exit.
         QUIT_MENU_ID => app.exit(0),
+        updater::RESTART_MENU_ID => updater::install(app),
         _ => {}
     });
     #[cfg(windows)]
@@ -220,6 +247,7 @@ fn setup_tray(handle: &AppHandle) {
         Menu::with_items(handle, &[&show, &quit])
     })();
     let (Ok(menu), Some(icon)) = (menu, handle.default_window_icon().cloned()) else { return };
+    *handle.state::<TrayMenu>().0.lock().unwrap() = Some(menu.clone());
     let _ = TrayIconBuilder::with_id("lexcraft")
         .icon(icon)
         .tooltip("LexCraft")

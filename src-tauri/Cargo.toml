@@ -19,6 +19,8 @@ tauri-plugin-opener = "=2.7.3"
 tauri-plugin-notification = "=2.8.1"
 tauri-plugin-autostart = "=2.7.0"
 tauri-plugin-dialog = "=2.8.4"
+# Updates (G-673): no zip feature, the NSIS installer is signed and served as is; rustls, as the rest of the shell.
+tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 serde_json = "=1.0.154"
 # The online sign-in (G-659): one small blocking HTTPS client (rustls, certificates verified, no redirects) and S256.
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
