@@ -14,8 +14,11 @@
   - GitHub's `latest` is the newest release that is neither a draft nor a pre-release.
   - `latest.json` names, for `darwin-aarch64` and `windows-x86_64`, the version, the archive's URL on the same
     release and its signature.
-- **When it looks.** 60 s after start, then every 6 hours, in a build that has updates (§3). A failure (no network, no
-  release, a bad answer) writes one line to the shell's log and waits for the next turn: there is no dialog for it.
+- **When it looks.** 60 s after start, then every 6 hours, in a build that has updates (§3) and runs from its own
+  place. It never looks from a disk image or a translocated copy, which the install could not replace. A failure (no
+  network, no release, a bad answer) writes one line to the shell's log and waits for the next turn: there is no
+  dialog for it. Timeouts: 30 s for `latest.json`, 10 minutes for the archive, so a stalled connection never stops
+  the looks.
 - **Download.**
   - The archive is downloaded in the background, then its signature is checked (`Update::download`).
   - It is written to the app's cache folder as `update-<version>.bin` and released from memory. Holding about 50 MB in
@@ -27,21 +30,22 @@
 - **The prompt.** Once per version:
   - a dialog: «È pronta una nuova versione di LexCraft (X.Y.Z). Riavvia per aggiornare: il lavoro salvato resta.»;
   - its buttons: «Riavvia ora» and «Più tardi»;
-  - the item «Riavvia per aggiornare a X.Y.Z…» in the Impostazioni menu, which stays until the restart (and on
-    Windows in the tray's menu too);
+  - the item «Riavvia per aggiornare a X.Y.Z…» in the Impostazioni menu, and on Windows in the tray's menu too. It is
+    added once and only renamed for a newer version, and it stays until the restart;
   - «Più tardi» closes the dialog, and the item stays.
-- **Install, only after «Riavvia ora» or the menu item.** The file is read and its signature checked again
-  (`Update::install` verifies before installing). Then:
-  - **macOS:**
-    1. The plugin replaces the `.app` in place.
-    2. The shell stops the local server (stdin closed, waited for, as at quit).
-    3. It restarts (`AppHandle::restart`).
-  - **Windows:**
-    1. The plugin runs the NSIS installer in passive mode and exits the process with `std::process::exit`, without
-       `RunEvent::Exit`.
-    2. So the shell replaces the plugin's `on_before_exit` with one that stops the local server first, then calls
-       `cleanup_before_exit`.
-    3. Otherwise `node.exe` would still be running and the installer could not replace it.
+- **Install, only after «Riavvia ora» or the menu item.** The same sequence on both systems:
+  1. The kept file is read and deleted.
+  2. Its signature and signed version are checked (`Update::verify`). A file changed on disk since the download is
+     refused here, the app goes on as it was, and a dialog says so.
+  3. A marker is written, so that the next start opens the window. A session started at login (`--autostart`, G-635)
+     would otherwise come back hidden: the plugin passes the same arguments on.
+  4. The local server is stopped and waited for (stdin closed, then a grace period, as at quit).
+  5. The plugin installs:
+     - on macOS it replaces the `.app` in place;
+     - on Windows it runs the NSIS installer in passive mode and ends the process. Its hook before that exit stops the
+       server too, since `RunEvent::Exit` does not run there, and `node.exe` must be released.
+  6. The app restarts whatever happened. A failed install starts the old version again; it never stays without its
+     server.
   - **The data.** The new version opens the same encrypted file. Its migrations run at start, with their own backup
     (lexcraft-core spec §4).
 - **Guards against an old or crafted version:**
@@ -52,38 +56,55 @@
 
 ## 2. The release workflow (`.github/workflows/release.yml`)
 
-**When it runs.** Only on `push` of a tag `v*.*.*`, never on a pull request. Its first job refuses unless:
-- the tag's commit is on `origin/main`;
-- the tag equals the version in `tauri.conf.json`, `Cargo.toml` and `package.json`.
+**When it runs.** Only on `push` of a tag `v*.*.*`, never on a pull request.
 
-**Building.** One job per system: `macos-latest` for aarch64, `windows-latest` for x64.
-- They do what CI does (pins, Node, resources) and then run
-  `npx tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":true}}'`.
-- The build's environment carries:
-  - `LEXCRAFT_UPDATES=1`;
-  - `LEXCRAFT_ONLINE_ORIGIN` from the repository variable `vars.LEXCRAFT_ONLINE_ORIGIN`. The address is not written
-    in the repository, which is public.
-- The signing key is in that step's environment only:
-  - `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, secrets of the GitHub environment
-    `updater`;
-  - the environment admits only tags `v*`, so no branch, fork or pull request can reach them.
+GitHub runs the workflow as the file stands at the tagged commit. A guard written in that file therefore binds only
+someone who does not change it. The protection lies in the repository's settings, set before the key is loaded:
+- a **tag ruleset** on `refs/tags/v*`: only admins may create, move or delete such a tag;
+- the **`updater` environment**:
+  - it admits only tags `v*`;
+  - it has a **required reviewer** (Guglielmo), who approves each signing run;
+  - it holds the two secrets, which are never repository secrets.
 
-**Checking the signatures.** Each signature is verified against the public key in `tauri.conf.json`, with a small
-example of the shell's own crate (`cargo run --example verify_update`, minisign-verify, already in the lock). The CLI
-only warns when the key does not match; the workflow fails.
+The guard job then catches mistakes. It refuses unless:
+- the tag's commit is a commit of `main` itself (first parent), not one of a branch merged into it;
+- the tag equals the version in `tauri.conf.json`, `Cargo.toml` and `package.json`;
+- `vars.LEXCRAFT_ONLINE_ORIGIN` is an https origin;
+- the public key is set.
 
-**Publishing.** A last job, the only one with `contents: write`:
-- `scripts/updater-manifest.mjs` writes `latest.json` from the two signatures, with the release's own URLs;
-- `gh release create <tag> --verify-tag` publishes, as a normal release:
-  - the `.dmg`;
-  - the NSIS `.exe`;
-  - the two update archives (`.app.tar.gz`, the NSIS `.exe` with its `.sig`);
-  - `latest.json`.
+**Build, without the key.** One job per system: `macos-latest` for aarch64, `windows-latest` for x64.
+- They do what CI does, then run `npx tauri build --ci -- --locked` with `LEXCRAFT_UPDATES=1` and the origin from the
+  repository variable. The address is not written in the repository, which is public.
+- The update archive:
+  - on macOS, the `.app` in a `tar.gz`, as the updater reads it;
+  - on Windows, the NSIS installer itself.
+- No build script, dependency or install script ever runs with the key.
 
-**Actions.** Every action is pinned to a full SHA. No third-party release action: `gh` on the runner does it. The
-workflow becomes the supply chain, so it gets the least it needs:
-- `permissions: contents: read` at the top;
-- `contents: write` in the publishing job only.
+**Sign, the only job with the key.**
+- It runs on a fresh Ubuntu runner, in the `updater` environment, and builds nothing.
+- The CLI comes from `package-lock.json`, installed with `npm ci --ignore-scripts`. It signs the two archives with
+  `tauri signer sign --app-version <version>`, so each signature names its version.
+- `scripts/verify-update.mjs` then checks each signature against the public key in `tauri.conf.json` and the
+  version. It is minisign with Node's own Ed25519 and BLAKE2b, with no dependency. The CLI only warns when the key
+  does not match; this fails.
+
+**Publish, the only job with `contents: write`.**
+- It checks the signatures again.
+- `scripts/updater-manifest.mjs` writes `latest.json`. Its URLs are built from constants and the version, and it
+  refuses files with other names.
+- `gh release create <tag> --verify-tag` publishes, as a normal release, the `.dmg`, the NSIS `.exe`, the macOS
+  archive, the signatures and `latest.json`.
+
+**Actions.** Every action is pinned to a full SHA, and no cache is restored. There is no third-party release
+action. `permissions: contents: read` applies at the top.
+
+`scripts/tests/updater.test.mjs` holds all of this:
+- the trigger;
+- the pins;
+- the key in the sign job alone;
+- a single `environment:` and a single `contents: write`;
+- the names;
+- the verifier, on a fixture signed with a throwaway key.
 
 ## 3. Builds without updates
 
@@ -94,6 +115,7 @@ workflow becomes the supply chain, so it gets the least it needs:
 ## 4. The key
 
 Guglielmo generates it on his Mac, with a password, using the instructions in the test folder. No session sees it.
+The same instructions set the tag ruleset and the `updater` environment with its reviewer (§2).
 
 - **The private key and its password:**
   - pasted as two secrets of the `updater` environment;
@@ -140,7 +162,7 @@ Guglielmo generates it on his Mac, with a password, using the instructions in th
      server stopped;
    - Rust tests for the parts without a network: the cache file's name and cleanup, the once-per-version prompt, the
      log line without URLs or keys;
-   - the `verify_update` example;
+   - `scripts/verify-update.mjs`;
    - `scripts/updater-manifest.mjs` with a test.
 3. **The release workflow**, with its guards.
 4. **An attack review** of the workflow and the updater, covering:

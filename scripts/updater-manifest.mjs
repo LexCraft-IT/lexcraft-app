@@ -5,6 +5,7 @@
 //   node scripts/updater-manifest.mjs <version> <mac .app.tar.gz> <windows -setup.exe> <out.json>
 // Each archive's signature is read from `<archive>.sig`.
 import { readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const RELEASES = 'https://github.com/LexCraft-IT/lexcraft-app/releases/download';
@@ -33,6 +34,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!out) {
     console.error('usage: updater-manifest.mjs <version> <mac .app.tar.gz> <windows -setup.exe> <out.json>');
     process.exit(2);
+  }
+  // The files given must be the ones the URLs name, or latest.json would point at nothing.
+  const names = assetNames(version);
+  for (const [file, platform] of [[mac, 'darwin-aarch64'], [windows, 'windows-x86_64']]) {
+    if (path.basename(file) !== names[platform]) {
+      console.error(`NOT OK: ${file} is not ${names[platform]}`);
+      process.exit(1);
+    }
   }
   const json = manifest({
     version,

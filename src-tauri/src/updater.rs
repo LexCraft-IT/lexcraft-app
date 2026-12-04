@@ -21,6 +21,12 @@ const FIRST_LOOK: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// The folder, in the app's cache, that holds a downloaded update until it is installed.
 const FOLDER: &str = "updates";
+/// The marker, in the app's config folder (outside FOLDER, which is emptied at start), that tells the next start it
+/// follows an update the lawyer asked for: the window opens even if the session was started at login.
+const SHOW_MARKER: &str = "show-after-update";
+/// The longest wait for latest.json, and for the archive.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Whether this build updates itself: only a release made by the release workflow, which sets `LEXCRAFT_UPDATES=1`.
 /// Local builds, pull requests' CI and development runs never look for updates.
@@ -39,6 +45,9 @@ struct Ready {
 pub struct Pending {
     ready: Mutex<Option<Ready>>,
     announced: Mutex<Option<String>>,
+    /// The «Riavvia per aggiornare» items already shown (the app menu's; on Windows the tray's too): their text is
+    /// changed for a newer version, never a second item added.
+    items: Mutex<Vec<MenuItem<Wry>>>,
 }
 
 /// A version as `latest.json` may name it, safe in a file name: digits, dots, and a pre-release of letters, digits,
@@ -86,6 +95,18 @@ fn log(line: &str) {
     eprintln!("[lexcraft] updater: {line}");
 }
 
+/// Whether this start follows an update the lawyer asked for; the marker is removed.
+pub fn take_show_marker(handle: &AppHandle) -> bool {
+    let Ok(dir) = handle.path().app_config_dir() else { return false };
+    std::fs::remove_file(dir.join(SHOW_MARKER)).is_ok()
+}
+
+fn write_show_marker(handle: &AppHandle) {
+    if let Ok(dir) = handle.path().app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(SHOW_MARKER), b""));
+    }
+}
+
 /// Starts the looks. `stop_server` stops the local server before the app goes (main.rs).
 pub fn start(handle: &AppHandle, stop_server: fn(&AppHandle)) {
     let folder = match handle.path().app_cache_dir() {
@@ -115,12 +136,13 @@ async fn look(handle: &AppHandle, folder: &Path, stop_server: fn(&AppHandle)) {
     let exit_handle = handle.clone();
     let updater = handle
         .updater_builder()
+        .timeout(CHECK_TIMEOUT)
         .on_before_exit(move || {
             stop_server(&exit_handle);
             exit_handle.cleanup_before_exit();
         })
         .build();
-    let update = match updater {
+    let mut update = match updater {
         Ok(updater) => match updater.check().await {
             Ok(Some(update)) => update,
             Ok(None) => return,
@@ -132,6 +154,8 @@ async fn look(handle: &AppHandle, folder: &Path, stop_server: fn(&AppHandle)) {
     if !clean_version(&version) {
         return log("refused a version that is not of the form X.Y.Z");
     }
+    // A stalled download must not hold the only look for ever.
+    update.timeout = Some(DOWNLOAD_TIMEOUT);
     // `download` checks the signature, and the version signed for, before it returns the bytes.
     let bytes = match update.download(|_, _| {}, || {}).await {
         Ok(bytes) => bytes,
@@ -144,8 +168,8 @@ async fn look(handle: &AppHandle, folder: &Path, stop_server: fn(&AppHandle)) {
     drop(bytes);
     *pending.ready.lock().unwrap() = Some(Ready { update, file });
     log(&format!("{version} is ready"));
+    show_menu_items(handle, &pending, &version);
     if first_announcement(&pending.announced, &version) {
-        add_menu_item(handle, &version);
         announce(handle, &version);
     }
 }
@@ -177,37 +201,68 @@ fn announce(handle: &AppHandle, version: &str) {
         });
 }
 
-fn add_menu_item(handle: &AppHandle, version: &str) {
-    let Some(menu) = handle.menu() else { return };
-    let Some(MenuItemKind::Submenu(settings)) = menu.get(SETTINGS_MENU_ID) else { return };
-    if let Ok(item) = MenuItem::<Wry>::with_id(handle, RESTART_MENU_ID, format!("Riavvia per aggiornare a {version}…"), true, None::<&str>) {
-        let _ = settings.insert(&item, 0);
+/// The menu items: added once (the app menu's Impostazioni; on Windows the tray's menu too), then only renamed.
+fn show_menu_items(handle: &AppHandle, pending: &Pending, version: &str) {
+    let text = format!("Riavvia per aggiornare a {version}…");
+    let mut items = pending.items.lock().unwrap();
+    if !items.is_empty() {
+        for item in items.iter() {
+            let _ = item.set_text(&text);
+        }
+        return;
+    }
+    let mut menus: Vec<Box<dyn Fn(&MenuItem<Wry>) -> bool>> = Vec::new();
+    if let Some(menu) = handle.menu() {
+        if let Some(MenuItemKind::Submenu(settings)) = menu.get(SETTINGS_MENU_ID) {
+            menus.push(Box::new(move |item| settings.insert(item, 0).is_ok()));
+        }
+    }
+    if let Some(tray) = crate::tray_menu(handle) {
+        menus.push(Box::new(move |item| tray.insert(item, 0).is_ok()));
+    }
+    for add in menus {
+        if let Ok(item) = MenuItem::<Wry>::with_id(handle, RESTART_MENU_ID, &text, true, None::<&str>) {
+            if add(&item) {
+                items.push(item);
+            }
+        }
     }
 }
 
-/// The lawyer's click: the kept file is read, checked again by the plugin, installed; the server stops; the app
-/// restarts (on Windows the installer ends the process itself, after the hook above). Off the main thread.
+fn tell(handle: &AppHandle, message: &str) {
+    handle.dialog().message(message).title("LexCraft").blocking_show();
+}
+
+/// The lawyer's click, off the main thread. The kept file is read and checked; the server stops; the plugin installs;
+/// the app restarts whatever happened, so that a failed install never leaves the app without its server (on Windows a
+/// successful install ends the process itself, after the hook in `look`). The next start opens the window.
 pub fn install(handle: &AppHandle) {
     let handle = handle.clone();
     std::thread::spawn(move || {
-        let Some(ready) = handle.state::<Pending>().ready.lock().unwrap().take() else { return };
-        let bytes = match std::fs::read(&ready.file) {
-            Ok(bytes) => bytes,
-            Err(why) => return log(&format!("the kept update is gone: {why}")),
+        let Some(ready) = handle.state::<Pending>().ready.lock().unwrap().take() else {
+            return tell(&handle, "Nessun aggiornamento è pronto in questo momento: LexCraft lo cercherà di nuovo da sola.");
         };
-        // `install` verifies the bytes first: a file changed on disk since the download is refused here.
-        if let Err(why) = ready.update.install(&bytes) {
-            let _ = std::fs::remove_file(&ready.file);
-            log(&format!("refused {}: {}", ready.update.version, short(&why.to_string())));
-            handle
-                .dialog()
-                .message("L'aggiornamento non è andato a buon fine. LexCraft continua con la versione di prima e riproverà più tardi.")
-                .title("LexCraft")
-                .blocking_show();
-            return;
-        }
+        let version = ready.update.version.clone();
+        let bytes = std::fs::read(&ready.file);
         let _ = std::fs::remove_file(&ready.file);
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                log(&format!("the kept {version} is gone: {why}"));
+                return tell(&handle, "L'aggiornamento scaricato non c'è più: LexCraft lo scaricherà di nuovo da sola.");
+            }
+        };
+        // Checked before the server stops: a file changed on disk since the download is refused here, and the app
+        // goes on as it was. `install` checks the same bytes again.
+        if let Err(why) = ready.update.verify(&bytes) {
+            log(&format!("refused {version}: {}", short(&why.to_string())));
+            return tell(&handle, "L'aggiornamento non è valido e non è stato installato. LexCraft continua con la versione di prima.");
+        }
+        write_show_marker(&handle);
         crate::stop_server(&handle);
+        if let Err(why) = ready.update.install(&bytes) {
+            log(&format!("could not install {version}: {}", short(&why.to_string())));
+        }
         handle.restart();
     });
 }

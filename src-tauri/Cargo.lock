@@ -2161,10 +2161,8 @@ name = "lexcraft"
 version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
- "base64 0.23.1",
  "getrandom 0.4.3",
  "keyring-core",
- "minisign-verify",
  "serde_json",
  "sha2 0.10.9",
  "tauri",

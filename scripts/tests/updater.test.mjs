@@ -1,14 +1,25 @@
-// The updater's invariants that live in configuration and in the manifest (G-673, docs/plans/updater.md).
+// The updater's invariants that live in configuration, in the release workflow and in the manifest (G-673,
+// docs/plans/updater.md).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RELEASES, assetNames, manifest } from '../updater-manifest.mjs';
+import { check, publicKey } from '../verify-update.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const conf = JSON.parse(readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+// Windows checks files out with CRLF.
+const read = (file) => readFileSync(path.join(root, file), 'utf8').replace(/\r\n/g, '\n');
+const conf = JSON.parse(read('src-tauri/tauri.conf.json'));
 const updater = conf.plugins.updater;
+const workflow = read('.github/workflows/release.yml');
+
+/** The workflow's jobs, each as its own text: from `  name:` at two spaces to the next. */
+const jobs = Object.fromEntries(
+  workflow.slice(workflow.indexOf('\njobs:\n') + 7).split(/\n(?=  [a-z][\w-]*:\n)/).map((block) => [block.match(/^ {2}([a-z][\w-]*):/)[1], block]),
+);
+const count = (text, pattern) => (text.match(pattern) ?? []).length;
 
 test('updates come from this repository\'s latest release only, over https', () => {
   assert.deepEqual(updater.endpoints, ['https://github.com/LexCraft-IT/lexcraft-app/releases/latest/download/latest.json']);
@@ -21,20 +32,36 @@ test('the signature must name the version it was made for, and no downgrade or i
   }
 });
 
-test('Windows installs passively; the base config makes no update archives (only the release workflow asks for them)', () => {
+test('Windows installs passively; the base config makes no update archives', () => {
   assert.equal(updater.windows.installMode, 'passive');
   assert.notEqual(conf.bundle.createUpdaterArtifacts, true);
 });
 
-test('the release workflow never runs on pull requests and holds the key only where it builds', () => {
-  const workflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
-  assert.doesNotMatch(workflow, /pull_request/);
-  assert.match(workflow, /^on:\n {2}push:\n {4}tags: \['v\*\.\*\.\*'\]\n/m);
-  for (const line of workflow.split('\n').filter((l) => /uses:/.test(l))) {
-    assert.match(line, /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v/, `not pinned to a SHA: ${line.trim()}`);
+test('the release workflow runs on a version tag and nothing else', () => {
+  assert.match(workflow, /\non:\n {2}push:\n {4}tags: \['v\*\.\*\.\*'\]\n\npermissions:\n {2}contents: read\n/);
+  for (const trigger of ['pull_request', 'workflow_dispatch', 'workflow_run', 'schedule', 'branches:']) {
+    assert.ok(!workflow.includes(trigger), trigger);
   }
-  const keyLines = workflow.split('\n').filter((l) => /TAURI_SIGNING_PRIVATE_KEY/.test(l));
-  assert.ok(keyLines.length === 2, 'the key and its password, once each');
+});
+
+test('every action is pinned to a full SHA', () => {
+  const uses = workflow.split('\n').filter((line) => /^\s*-?\s*uses:/.test(line));
+  assert.ok(uses.length > 0);
+  for (const line of uses) assert.match(line, /uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v/, line.trim());
+  assert.ok(!/cache:/.test(workflow), 'no cache is restored');
+});
+
+test('the key reaches one step of the sign job alone, which builds nothing, and only publish may write', () => {
+  assert.deepEqual(Object.keys(jobs), ['guard', 'web', 'build', 'sign', 'publish']);
+  assert.equal(count(workflow, /secrets\./g), 2);
+  assert.equal(count(jobs.sign, /secrets\.TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)? \}\}/g), 2);
+  assert.ok(!/secrets: inherit|toJSON\(secrets/.test(workflow));
+  assert.equal(count(workflow, /environment:/g), 1);
+  assert.match(jobs.sign, /\n {4}environment: updater\n/);
+  assert.match(jobs.sign, /npm ci --ignore-scripts/);
+  assert.ok(!/tauri build|cargo |build-resources/.test(jobs.sign), 'the sign job builds nothing');
+  assert.equal(count(workflow, /contents: write/g), 1);
+  assert.match(jobs.publish, /\n {4}permissions:\n {6}contents: write\n/);
 });
 
 test('the manifest names each platform\'s archive on this release, from the version only', () => {
@@ -42,6 +69,8 @@ test('the manifest names each platform\'s archive on this release, from the vers
   assert.equal(json.version, '0.2.1');
   assert.deepEqual(json.platforms['darwin-aarch64'], { signature: 'c2ln', url: `${RELEASES}/v0.2.1/${assetNames('0.2.1')['darwin-aarch64']}` });
   assert.equal(json.platforms['windows-x86_64'].url, `${RELEASES}/v0.2.1/LexCraft_0.2.1_x64-setup.exe`);
+  // The workflow writes the files under the same names.
+  assert.ok(workflow.includes('dist/LexCraft_${VERSION}_aarch64.app.tar.gz') && workflow.includes('LexCraft_${VERSION}_x64-setup.exe'));
 });
 
 test('the manifest refuses a version that is not X.Y.Z and a missing signature', () => {
@@ -49,4 +78,16 @@ test('the manifest refuses a version that is not X.Y.Z and a missing signature',
     assert.throws(() => manifest({ version, signatures: { 'darwin-aarch64': 'a', 'windows-x86_64': 'a' } }), /not a release version/);
   }
   assert.throws(() => manifest({ version: '0.2.1', signatures: { 'darwin-aarch64': 'a' } }), /no signature for windows/);
+});
+
+test('the verifier accepts a signature for its version and refuses another version, a changed file, another key', () => {
+  const dir = path.join(root, 'scripts/tests/fixtures/updater');
+  const pub = publicKey(readFileSync(path.join(dir, 'test-key.pub'), 'utf8'));
+  const data = readFileSync(path.join(dir, 'archive.bin'));
+  const sig = readFileSync(path.join(dir, 'archive.bin.sig'), 'utf8');
+  check(pub, data, sig, '0.2.1');
+  assert.throws(() => check(pub, data, sig, '0.2.2'), /signed for 0\.2\.1, released as 0\.2\.2/);
+  assert.throws(() => check(pub, Buffer.concat([data, Buffer.from('x')]), sig, '0.2.1'), /does not verify/);
+  const other = { ...pub, keynum: Buffer.alloc(8) };
+  assert.throws(() => check(other, data, sig, '0.2.1'), /another key/);
 });

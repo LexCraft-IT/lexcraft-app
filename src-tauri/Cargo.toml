@@ -36,9 +36,3 @@ windows-native-keyring-store = { version = "=1.1.0", default-features = false }
 [profile.release]
 codegen-units = 1
 lto = true
-
-[dev-dependencies]
-# `cargo run --example verify_update`: the release workflow checks each update archive against the public key in
-# tauri.conf.json with the same crate the updater uses (G-673).
-minisign-verify = "=0.3.0"
-base64 = "=0.23.1"

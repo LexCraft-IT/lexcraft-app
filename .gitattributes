@@ -1,0 +1,2 @@
+# The updater verifier fixtures are signed bytes: never converted to CRLF on Windows.
+scripts/tests/fixtures/** -text

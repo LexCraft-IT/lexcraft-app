@@ -38,6 +38,15 @@ struct Running(Mutex<Option<sidecar::Server>>);
 #[derive(Default)]
 struct OnlineSlot(OnceLock<online::Online>);
 
+/// The tray's menu (Windows), kept so that the updater can add its item there too.
+#[derive(Default)]
+struct TrayMenu(Mutex<Option<Menu<Wry>>>);
+
+/// The tray's menu, if there is one.
+pub(crate) fn tray_menu(handle: &AppHandle) -> Option<Menu<Wry>> {
+    handle.state::<TrayMenu>().0.lock().unwrap().clone()
+}
+
 /// The server's port once READY: the only origin, beside the starting page, the window may show.
 type ServerPort = Arc<Mutex<Option<u16>>>;
 
@@ -62,15 +71,20 @@ fn main() {
         .manage(Running::default())
         .manage(OnlineSlot::default())
         .manage(updater::Pending::default())
+        .manage(TrayMenu::default())
         .setup(|app| {
             let port: ServerPort = Arc::default();
             let (on_nav, on_new) = (app.handle().clone(), app.handle().clone());
             let (nav_port, new_port) = (Arc::clone(&port), Arc::clone(&port));
             setup_menu(app.handle());
-            if updater::enabled() && dev_run().is_none() {
+            // Never from a disk image or a translocated copy: the install could not replace it.
+            let settled = std::env::current_exe().map(|exe| !unsettled(&exe)).unwrap_or(false);
+            if updater::enabled() && dev_run().is_none() && settled {
                 updater::start(app.handle(), stop_server);
             }
-            let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG);
+            // After an update the lawyer asked for, the window opens even in a session started at login (G-673).
+            let after_update = updater::take_show_marker(app.handle());
+            let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG) && !after_update;
             // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
             let builder = match driver_browser_args() {
@@ -233,6 +247,7 @@ fn setup_tray(handle: &AppHandle) {
         Menu::with_items(handle, &[&show, &quit])
     })();
     let (Ok(menu), Some(icon)) = (menu, handle.default_window_icon().cloned()) else { return };
+    *handle.state::<TrayMenu>().0.lock().unwrap() = Some(menu.clone());
     let _ = TrayIconBuilder::with_id("lexcraft")
         .icon(icon)
         .tooltip("LexCraft")

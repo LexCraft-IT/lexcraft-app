@@ -1,9 +1,12 @@
 name: Release
 
 # The app's releases and their automatic updates (G-673, docs/plans/updater.md §2). This workflow is the updates'
-# supply chain: it runs only on a release tag pushed from main, never on a pull request; every action is pinned to a
-# full SHA; no cache is restored (a cache can be written by another ref); the signing key is a secret of the `updater`
-# environment, which admits only tags `v*`, and reaches the one step that builds.
+# supply chain: it runs only on a release tag, never on a pull request; every action is pinned to a full SHA; no cache
+# is restored (a cache can be written by another ref). The signing key is a secret of the `updater` environment (tags
+# `v*` only, a required reviewer) and reaches one step of one job, on a fresh runner that builds nothing: the builds run
+# without it, so no build script or dependency ever sees it. Tags `v*` are protected by a ruleset (admins only), because
+# GitHub runs this file as it is at the tagged commit: the guard below catches mistakes, the ruleset and the reviewer
+# keep the key (docs/plans/updater.md §2).
 on:
   push:
     tags: ['v*.*.*']
@@ -38,7 +41,8 @@ jobs:
           [[ "$tag" =~ ^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || { echo "not a release tag: $tag"; exit 1; }
           version="${tag#v}"
           git fetch --quiet origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "the tag's commit is not on main"; exit 1; }
+          # A commit of main itself (first parent), not one of a branch merged into it.
+          git rev-list --first-parent origin/main | grep -qxF "$GITHUB_SHA" || { echo "the tag's commit is not on main"; exit 1; }
           conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
           pkg=$(node -p "require('./package.json').version")
           cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
@@ -72,17 +76,13 @@ jobs:
           retention-days: 3
 
   build:
+    # Without the key: the installers and the update archive, unsigned for the updater.
     name: Build (${{ matrix.os }})
     needs: [guard, web]
-    environment: updater
     strategy:
       fail-fast: true
       matrix:
-        include:
-          - os: macos-latest
-            platform: darwin-aarch64
-          - os: windows-latest
-            platform: windows-x86_64
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -105,14 +105,13 @@ jobs:
           name: web
           path: src-tauri/resources/web
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-      # The only step that sees the key. LEXCRAFT_UPDATES turns the updater on in this build alone (updater::enabled).
-      - name: Build the installers and the signed update archive
-        run: npx tauri build --ci --config "{\"bundle\":{\"createUpdaterArtifacts\":true}}"
+      # LEXCRAFT_UPDATES turns the updater on in this build alone (updater::enabled).
+      - name: Build the installers
+        shell: bash
+        run: npx tauri build --ci -- --locked
         env:
           LEXCRAFT_UPDATES: '1'
           LEXCRAFT_ONLINE_ORIGIN: ${{ vars.LEXCRAFT_ONLINE_ORIGIN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - name: The local server's flow, with the Node of the built app (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -120,37 +119,78 @@ jobs:
           app=src-tauri/target/release/bundle/macos/LexCraft.app
           codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep -q com.apple.security.cs.allow-jit
           "$app/Contents/MacOS/node" core/apps/server/scripts/local-flow.mjs
-      # The release's files under fixed names (scripts/updater-manifest.mjs, assetNames), each archive checked against
-      # the public key in tauri.conf.json and the version: the CLI only warns on a key that does not match.
-      - name: Collect and verify
+      # The release's files under the names scripts/updater-manifest.mjs expects (assetNames). On macOS the update
+      # archive is the .app in a tar.gz, as the updater reads it (its first path component skipped); on Windows it is
+      # the NSIS installer itself.
+      - name: Collect
         shell: bash
         run: |
           set -euo pipefail
           bundle=src-tauri/target/release/bundle
           mkdir dist
-          if [ "${{ matrix.platform }}" = darwin-aarch64 ]; then
-            cp "$bundle/macos/LexCraft.app.tar.gz" "dist/LexCraft_${VERSION}_aarch64.app.tar.gz"
-            cp "$bundle/macos/LexCraft.app.tar.gz.sig" "dist/LexCraft_${VERSION}_aarch64.app.tar.gz.sig"
+          if [ "$RUNNER_OS" = macOS ]; then
+            COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "dist/LexCraft_${VERSION}_aarch64.app.tar.gz" -C "$bundle/macos" LexCraft.app
             cp "$bundle/dmg/LexCraft_${VERSION}_aarch64.dmg" dist/
-            archive="dist/LexCraft_${VERSION}_aarch64.app.tar.gz"
           else
             cp "$bundle/nsis/LexCraft_${VERSION}_x64-setup.exe" dist/
-            cp "$bundle/nsis/LexCraft_${VERSION}_x64-setup.exe.sig" dist/
-            archive="dist/LexCraft_${VERSION}_x64-setup.exe"
           fi
-          cargo run --locked --quiet --manifest-path src-tauri/Cargo.toml --example verify_update -- \
-            src-tauri/tauri.conf.json "$VERSION" "$archive"
+          ls -la dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.platform }}
+          name: release-${{ runner.os }}
           path: dist/
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    # The only job that may write: latest.json from the two signatures, then the release with every file.
-    name: Publish
+  sign:
+    # The only job with the key: a fresh runner that builds nothing. The pinned CLI from package-lock.json, installed
+    # without running any package's scripts, signs the two update archives for the release's version; each signature
+    # is then checked against the public key in tauri.conf.json (the CLI only warns on a key that does not match).
+    name: Sign
     needs: [guard, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: updater
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Sign the update archives
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for archive in "dist/LexCraft_${VERSION}_aarch64.app.tar.gz" "dist/LexCraft_${VERSION}_x64-setup.exe"; do
+            npx tauri signer sign --app-version "$VERSION" "$archive" > /dev/null
+          done
+      - name: Verify the signatures
+        run: |
+          node scripts/verify-update.mjs src-tauri/tauri.conf.json "$VERSION" \
+            "dist/LexCraft_${VERSION}_aarch64.app.tar.gz" "dist/LexCraft_${VERSION}_x64-setup.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signatures
+          path: dist/*.sig
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # The only job that may write: latest.json from the two signatures, checked once more, then the release.
+    name: Publish
+    needs: [guard, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -169,10 +209,16 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
-      - name: latest.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signatures
+          path: dist
+      - name: Verify, and write latest.json
         run: |
-          node scripts/updater-manifest.mjs "$VERSION" \
-            "dist/LexCraft_${VERSION}_aarch64.app.tar.gz" "dist/LexCraft_${VERSION}_x64-setup.exe" dist/latest.json
+          mac="dist/LexCraft_${VERSION}_aarch64.app.tar.gz"
+          windows="dist/LexCraft_${VERSION}_x64-setup.exe"
+          node scripts/verify-update.mjs src-tauri/tauri.conf.json "$VERSION" "$mac" "$windows"
+          node scripts/updater-manifest.mjs "$VERSION" "$mac" "$windows" dist/latest.json
       - name: The release
         env:
           GH_TOKEN: ${{ github.token }}
