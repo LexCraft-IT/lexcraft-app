@@ -24,6 +24,9 @@ const FOLDER: &str = "updates";
 /// The marker, in the app's config folder (outside FOLDER, which is emptied at start), that tells the next start it
 /// follows an update the lawyer asked for: the window opens even if the session was started at login.
 const SHOW_MARKER: &str = "show-after-update";
+/// The marker of an install that failed, holding its version: the next start says so once, and does not offer the
+/// same version again in that session (a failure that repeats would otherwise loop: prompt, click, restart, prompt).
+const FAILED_MARKER: &str = "update-failed";
 /// The longest wait for latest.json, and for the archive.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -107,8 +110,29 @@ fn write_show_marker(handle: &AppHandle) {
     }
 }
 
+/// The version of an install that failed before this start, if any; the marker is removed.
+fn take_failed_marker(handle: &AppHandle) -> Option<String> {
+    let file = handle.path().app_config_dir().ok()?.join(FAILED_MARKER);
+    let version = std::fs::read_to_string(&file).ok();
+    let _ = std::fs::remove_file(&file);
+    version.map(|v| v.trim().to_string()).filter(|v| clean_version(v))
+}
+
+fn write_failed_marker(handle: &AppHandle, version: &str) {
+    if let Ok(dir) = handle.path().app_config_dir() {
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(FAILED_MARKER), version));
+    }
+}
+
 /// Starts the looks. `stop_server` stops the local server before the app goes (main.rs).
 pub fn start(handle: &AppHandle, stop_server: fn(&AppHandle)) {
+    if let Some(version) = take_failed_marker(handle) {
+        *handle.state::<Pending>().announced.lock().unwrap() = Some(version.clone());
+        let app = handle.clone();
+        std::thread::spawn(move || {
+            tell(&app, &format!("L'aggiornamento a LexCraft {version} non è riuscito: LexCraft continua con la versione di prima. Puoi riprovare dal menu Impostazioni quando la nuova versione sarà di nuovo pronta."));
+        });
+    }
     let folder = match handle.path().app_cache_dir() {
         Ok(dir) => dir.join(FOLDER),
         Err(why) => return log(&format!("no cache folder: {why}")),
@@ -262,6 +286,7 @@ pub fn install(handle: &AppHandle) {
         crate::stop_server(&handle);
         if let Err(why) = ready.update.install(&bytes) {
             log(&format!("could not install {version}: {}", short(&why.to_string())));
+            write_failed_marker(&handle, &version);
         }
         handle.restart();
     });

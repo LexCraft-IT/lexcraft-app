@@ -42,7 +42,9 @@ jobs:
           version="${tag#v}"
           git fetch --quiet origin main
           # A commit of main itself (first parent), not one of a branch merged into it.
-          git rev-list --first-parent origin/main | grep -qxF "$GITHUB_SHA" || { echo "the tag's commit is not on main"; exit 1; }
+          # Through a file: `grep -q` stops at the first match and, with pipefail, the writer's SIGPIPE would fail the guard.
+          git rev-list --first-parent origin/main > "$RUNNER_TEMP/main-commits.txt"
+          grep -qxF "$GITHUB_SHA" "$RUNNER_TEMP/main-commits.txt" || { echo "the tag's commit is not on main"; exit 1; }
           conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
           pkg=$(node -p "require('./package.json').version")
           cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)

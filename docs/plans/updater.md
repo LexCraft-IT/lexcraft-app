@@ -46,6 +46,8 @@
        server too, since `RunEvent::Exit` does not run there, and `node.exe` must be released.
   6. The app restarts whatever happened. A failed install starts the old version again; it never stays without its
      server.
+     A failed install also leaves a marker with its version. The next start says «L'aggiornamento a X non è
+     riuscito», once, and does not offer X again in that session.
   - **The data.** The new version opens the same encrypted file. Its migrations run at start, with their own backup
     (lexcraft-core spec §4).
 - **Guards against an old or crafted version:**
@@ -74,7 +76,8 @@ The guard job then catches mistakes. It refuses unless:
 
 **Build, without the key.** One job per system: `macos-latest` for aarch64, `windows-latest` for x64.
 - They do what CI does, then run `npx tauri build --ci -- --locked` with `LEXCRAFT_UPDATES=1` and the origin from the
-  repository variable. The address is not written in the repository, which is public.
+  repository variable. The address is not written in the repository. The binaries carry it, and the releases are
+  public (§6), so anyone who downloads one can read it: the origin is the one Funnel already exposes to the internet.
 - The update archive:
   - on macOS, the `.app` in a `tar.gz`, as the updater reads it;
   - on Windows, the NSIS installer itself.
