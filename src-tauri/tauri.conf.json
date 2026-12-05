@@ -58,7 +58,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ1RkYyOUJGMTU0RkEyMDUKUldRRm9rOFZ2eW4vUmVlRHRhT3NZNHZ6b29nWG5ySmkrQm1GNjRZZE9qY0VSV3VRV01aTy9MNWcK",
       "endpoints": [
         "https://github.com/LexCraft-IT/lexcraft-app/releases/latest/download/latest.json"
       ],
