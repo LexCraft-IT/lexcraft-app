@@ -1,0 +1,38 @@
+[package]
+name = "lexcraft"
+version = "0.2.0"
+description = "LexCraft for the desktop"
+license = "MPL-2.0"
+edition = "2021"
+rust-version = "1.90"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "=2.7.6", features = [] }
+
+[dependencies]
+tauri = { version = "=2.12.7", features = ["tray-icon"] }
+getrandom = "=0.4.3"
+keyring-core = "=1.0.1"
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-opener = "=2.7.3"
+tauri-plugin-notification = "=2.8.1"
+tauri-plugin-autostart = "=2.7.0"
+tauri-plugin-dialog = "=2.8.4"
+# Updates (G-673): no zip feature, the NSIS installer is signed and served as is; rustls, as the rest of the shell.
+tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
+serde_json = "=1.0.154"
+# The online sign-in (G-659): one small blocking HTTPS client (rustls, certificates verified, no redirects) and S256.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+sha2 = "=0.10.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The login keychain; the protected (data-protection) store needs a provisioning profile, checked with signing in M5.
+apple-native-keyring-store = { version = "=1.0.2", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "=1.1.0", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = true

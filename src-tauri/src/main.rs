@@ -1,0 +1,506 @@
+// LexCraft for the desktop (G-612, G-615): the shell. It starts lexcraft-core's local server on the lawyer's
+// encrypted file and shows lexcraft-web in its window (docs/plans/m2-shell.md).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod folders;
+mod key;
+mod notify;
+mod oauth;
+mod online;
+mod sidecar;
+mod updater;
+mod window;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, Wry, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+
+/// The argument the login item starts the app with: the server runs for the alerts, the window stays hidden.
+const AUTOSTART_ARG: &str = "--autostart";
+const AUTOSTART_MENU_ID: &str = "autostart";
+const QUIT_MENU_ID: &str = "quit";
+const SHOW_MENU_ID: &str = "show";
+const FOLDER_MENU_ID: &str = "practice-folder";
+const SIGN_IN_MENU_ID: &str = "online-sign-in";
+const SIGN_OUT_MENU_ID: &str = "online-sign-out";
+
+/// The running server.
+#[derive(Default)]
+struct Running(Mutex<Option<sidecar::Server>>);
+
+/// The online sign-in (G-659), once the shell has started it: only in a build that has an online origin.
+#[derive(Default)]
+struct OnlineSlot(OnceLock<online::Online>);
+
+/// The tray's menu (Windows), kept so that the updater can add its item there too.
+#[derive(Default)]
+struct TrayMenu(Mutex<Option<Menu<Wry>>>);
+
+/// The tray's menu, if there is one.
+pub(crate) fn tray_menu(handle: &AppHandle) -> Option<Menu<Wry>> {
+    handle.state::<TrayMenu>().0.lock().unwrap().clone()
+}
+
+/// The server's port once READY: the only origin, beside the starting page, the window may show.
+type ServerPort = Arc<Mutex<Option<u16>>>;
+
+fn main() {
+    let app = tauri::Builder::default()
+        // First, as the plugin asks: a second launch focuses this window instead of starting another server.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_window(app)))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])));
+    // G-673: only a release made by the release workflow updates itself (updater::enabled).
+    let app = if updater::enabled() { app.plugin(tauri_plugin_updater::Builder::new().build()) } else { app };
+    let app = app
+        // G-658: closing the window only hides it; the app keeps running for the alerts. «Esci» quits.
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .manage(Running::default())
+        .manage(OnlineSlot::default())
+        .manage(updater::Pending::default())
+        .manage(TrayMenu::default())
+        .setup(|app| {
+            let port: ServerPort = Arc::default();
+            let (on_nav, on_new) = (app.handle().clone(), app.handle().clone());
+            let (nav_port, new_port) = (Arc::clone(&port), Arc::clone(&port));
+            setup_menu(app.handle());
+            // Never from a disk image or a translocated copy: the install could not replace it.
+            let settled = std::env::current_exe().map(|exe| !unsettled(&exe)).unwrap_or(false);
+            if updater::enabled() && dev_run().is_none() && settled {
+                updater::start(app.handle(), stop_server);
+            }
+            // After an update the lawyer asked for, the window opens even in a session started at login (G-673).
+            let after_update = updater::take_show_marker(app.handle());
+            let at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG) && !after_update;
+            // Built here, not from tauri.conf.json, for its two guards on every navigation and every new window.
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            let builder = match driver_browser_args() {
+                Some(args) => builder.additional_browser_args(&args),
+                None => builder,
+            };
+            builder
+                .visible(!at_login)
+                .title("LexCraft")
+                .inner_size(1280.0, 820.0)
+                .min_inner_size(900.0, 600.0)
+                .on_navigation(move |url| route(&on_nav, url, *nav_port.lock().unwrap()))
+                .on_new_window(move |url, _| {
+                    route(&on_new, &url, *new_port.lock().unwrap());
+                    NewWindowResponse::Deny
+                })
+                .build()?;
+            let handle = app.handle().clone();
+            // Off the main thread: the keychain may ask, and the server takes a moment to be READY.
+            std::thread::spawn(move || match start(&handle, &port) {
+                Ok(server) => *handle.state::<Running>().0.lock().unwrap() = Some(server),
+                Err(message) => show_on_start_page(&handle, &message),
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("LexCraft could not start");
+    app.run(|handle, event| match event {
+        RunEvent::Exit => stop_server(handle),
+        // The Dock icon of an app started at login, with its window hidden.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_window(handle),
+        _ => {}
+    });
+}
+
+/// Stops the local server and waits for it (stdin closed, then a grace period): at exit, and before an update
+/// replaces the app (updater.rs). Idempotent.
+pub(crate) fn stop_server(handle: &AppHandle) {
+    if let Some(server) = handle.state::<Running>().0.lock().unwrap().take() {
+        server.stop();
+    }
+}
+
+fn show_window(handle: &AppHandle) {
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// G-635: alerts reach the lawyer with the window closed, so the app opens at login by default, without a window.
+/// The default is set once (a marker in the app's config folder); afterwards the menu item is the lawyer's choice.
+/// The login item names the app's path: it is written again at each start, so it follows the app when it moves (out
+/// of a disk image into Applications, or after an update). An app run from where it cannot stay (`unsettled`) never
+/// writes one, nor sets the default: that waits for the app's own place. Returns whether the app is settled, and
+/// whether the login item is on.
+fn setup_autostart(handle: &AppHandle) -> (bool, bool) {
+    let launcher = handle.autolaunch();
+    let settled = std::env::current_exe().map(|exe| !unsettled(&exe)).unwrap_or(false);
+    if settled {
+        if let Ok(dir) = handle.path().app_config_dir() {
+            let marker = dir.join("autostart-default-set");
+            if !marker.exists() && std::fs::create_dir_all(&dir).is_ok() {
+                let _ = launcher.enable();
+                let _ = std::fs::write(&marker, b"");
+            }
+        }
+        // Enabled: written again with this start's path (an item left pointing at an ejected disk image included).
+        if launcher.is_enabled().unwrap_or(false) {
+            let _ = launcher.enable();
+        }
+    }
+    (settled, launcher.is_enabled().unwrap_or(false))
+}
+
+/// The «Impostazioni» menu and the handler of the app menu and the tray's. A development run on a folder of its own
+/// (`dev_run`) leaves the computer's login items and practices' folder alone, so it has neither of those two items.
+/// The sign-in items exist only in a build with an online origin.
+fn setup_menu(handle: &AppHandle) {
+    let dev = dev_run().is_some();
+    let autostart = if dev { None } else { Some(setup_autostart(handle)) };
+    let online = online::build_origin().is_some();
+    let menu = Menu::default(handle).and_then(|menu| {
+        // From a disk image the item stays as it is and cannot be changed: it would name a path that goes with the image.
+        let autostart_item = autostart
+            .map(|(settled, enabled)| CheckMenuItem::with_id(handle, AUTOSTART_MENU_ID, "Apri LexCraft all'accesso", settled, enabled, None::<&str>))
+            .transpose()?;
+        let folder = (!dev).then(|| MenuItem::with_id(handle, FOLDER_MENU_ID, "Cartella delle pratiche…", true, None::<&str>)).transpose()?;
+        let sign_in = online.then(|| MenuItem::with_id(handle, SIGN_IN_MENU_ID, "Accedi a LexCraft online…", true, None::<&str>)).transpose()?;
+        let sign_out = online.then(|| MenuItem::with_id(handle, SIGN_OUT_MENU_ID, "Esci da LexCraft online", true, None::<&str>)).transpose()?;
+        let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
+        let separator = PredefinedMenuItem::separator(handle)?;
+        let mut entries: Vec<&dyn IsMenuItem<Wry>> = Vec::new();
+        if let Some(item) = &autostart_item {
+            entries.push(item);
+        }
+        if let Some(item) = &folder {
+            entries.push(item);
+        }
+        for item in [&sign_in, &sign_out].into_iter().flatten() {
+            entries.push(item);
+        }
+        entries.push(&separator);
+        entries.push(&quit);
+        let settings = Submenu::with_id_and_items(handle, updater::SETTINGS_MENU_ID, "Impostazioni", true, &entries)?;
+        menu.append(&settings)?;
+        Ok(menu)
+    });
+    if let Ok(menu) = menu {
+        let _ = handle.set_menu(menu);
+    }
+    // One handler for the app menu and the tray's menu.
+    handle.on_menu_event(|app, event| match event.id().as_ref() {
+        AUTOSTART_MENU_ID => {
+            let launcher = app.autolaunch();
+            let _ = if launcher.is_enabled().unwrap_or(false) { launcher.disable() } else { launcher.enable() };
+        }
+        SHOW_MENU_ID => show_window(app),
+        FOLDER_MENU_ID => {
+            // The dialogs block: off the main thread.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if choose_folder(&app, false).is_some() {
+                    app.dialog()
+                        .message("La nuova cartella delle pratiche vale dal prossimo avvio di LexCraft.")
+                        .title("LexCraft")
+                        .blocking_show();
+                }
+            });
+        }
+        // The sign-in's work, its dialogs included, is the online worker's: this only hands it the request.
+        SIGN_IN_MENU_ID => {
+            if let Some(online) = app.state::<OnlineSlot>().0.get() {
+                online.sign_in();
+            }
+        }
+        SIGN_OUT_MENU_ID => {
+            if let Some(online) = app.state::<OnlineSlot>().0.get() {
+                online.sign_out();
+            }
+        }
+        // The server stops at RunEvent::Exit.
+        QUIT_MENU_ID => app.exit(0),
+        updater::RESTART_MENU_ID => updater::install(app),
+        _ => {}
+    });
+    #[cfg(windows)]
+    setup_tray(handle);
+}
+
+/// On Windows the hidden app is found, opened and quit from its icon in the notification area (G-658).
+#[cfg(windows)]
+fn setup_tray(handle: &AppHandle) {
+    use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+    let menu = (|| {
+        let show = MenuItem::with_id(handle, SHOW_MENU_ID, "Apri LexCraft", true, None::<&str>)?;
+        let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, None::<&str>)?;
+        Menu::with_items(handle, &[&show, &quit])
+    })();
+    let (Ok(menu), Some(icon)) = (menu, handle.default_window_icon().cloned()) else { return };
+    *handle.state::<TrayMenu>().0.lock().unwrap() = Some(menu.clone());
+    let _ = TrayIconBuilder::with_id("lexcraft")
+        .icon(icon)
+        .tooltip("LexCraft")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, .. } = event {
+                show_window(tray.app_handle());
+            }
+        })
+        .build(handle);
+}
+
+/// Asks where the practices' folder goes (default Documents/LexCraft), shows the warning with the disk's encryption,
+/// and keeps the choice. None when the lawyer does not choose (then folders stay off, and the next start asks again).
+fn choose_folder(handle: &AppHandle, first_start: bool) -> Option<PathBuf> {
+    let config = handle.path().app_config_dir().ok()?;
+    let documents = handle.path().document_dir().ok()?;
+    let default = documents.join("LexCraft");
+    let use_default = first_start
+        && handle
+            .dialog()
+            .message(format!(
+                "LexCraft può tenere i file di ogni pratica in cartelle sul computer.\n\nDove vuoi tenerle?\n{}",
+                default.display()
+            ))
+            .title("Cartella delle pratiche")
+            .buttons(MessageDialogButtons::OkCancelCustom("Usa Documenti/LexCraft".into(), "Scegli un'altra cartella".into()))
+            .blocking_show();
+    let folder = if use_default {
+        default
+    } else {
+        match handle.dialog().file().set_directory(&documents).set_title("Cartella delle pratiche").blocking_pick_folder()? {
+            FilePath::Path(path) => path,
+            FilePath::Url(url) => url.to_file_path().ok()?,
+        }
+    };
+    std::fs::create_dir_all(&folder).ok()?;
+    handle
+        .dialog()
+        .message(folders::warning(&folder, folders::disk_encryption(&folder)))
+        .title("La cartella delle pratiche non è cifrata")
+        .kind(MessageDialogKind::Warning)
+        .blocking_show();
+    folders::save(&config, &folder).ok()?;
+    Some(folder)
+}
+
+/// Allowed in the window, opened in the system browser, or refused (src/window.rs).
+fn route(handle: &AppHandle, url: &Url, port: Option<u16>) -> bool {
+    let decision = window::decide(url, port);
+    if cfg!(debug_assertions) {
+        eprintln!("[lexcraft] navigation {} {decision:?}", url.origin().ascii_serialization());
+    }
+    match decision {
+        window::Decision::Allow => true,
+        window::Decision::External => {
+            let _ = handle.opener().open_url(url.as_str(), None::<&str>);
+            false
+        }
+        window::Decision::Deny => false,
+    }
+}
+
+/// The key, a launch secret, the server READY on the app's local data folder, then the window on its page.
+fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, String> {
+    let log_dir = handle.path().app_log_dir().map_err(|e| e.to_string())?;
+    let log = log_dir.join("server.log");
+    let fail = |detail: String| {
+        eprintln!("[lexcraft] {detail}");
+        format!("LexCraft non è riuscito ad avviarsi. Il registro è in {}.", log.display())
+    };
+    // The local folder, never the roaming one on Windows: a SQLite file must not roam with a profile.
+    let mut data = handle.path().app_local_data_dir().map_err(|e| fail(e.to_string()))?;
+    // A development build may run on a data folder and a keychain item of its own; a release build never reads these.
+    let service = key::service_name();
+    if let Some(dir) = dev_run() {
+        data = dir;
+    }
+    key::use_system_store().map_err(|e| fail(e.to_string()))?;
+    let entry = key::key_entry(&service).map_err(|e| fail(e.to_string()))?;
+    let key = match key::database_key(&entry, data.join("lexcraft.db").exists()) {
+        Ok(key) => key,
+        Err(key::KeyError::MissingForExistingData) => {
+            return Err("La chiave che apre i dati di LexCraft non è nel portachiavi: i dati restano dove sono, ma senza la chiave non si possono aprire.".into())
+        }
+        Err(error) => return Err(fail(error.to_string())),
+    };
+    let launch = key::launch_secret().map_err(|e| fail(e.to_string()))?;
+    // G-629: the practices' folder, asked at first start; without it, folders stay off.
+    let folder = match dev_run() {
+        // A development run asks nothing: its practices' folder, if any, comes from LEXCRAFT_FOLDER_DIR.
+        Some(_) => std::env::var_os("LEXCRAFT_FOLDER_DIR").map(PathBuf::from),
+        None => handle.path().app_config_dir().ok().and_then(|dir| folders::load(&dir)).or_else(|| choose_folder(handle, true)),
+    };
+    // G-659: the account for the sources, in a build that has LexCraft online's origin; without it, or if it cannot start,
+    // the server is given no origin and never forwards.
+    let online = start_online(handle, &service);
+    let online_origin = online.as_ref().map(|(origin, _)| origin.as_str().to_owned());
+    let online = online.map(|(_, online)| online);
+    let paths = sidecar::Paths {
+        node: node_path(),
+        main: resource(handle, "server/main.cjs")?,
+        web: resource(handle, "web")?,
+        data,
+        log: log.clone(),
+        folder,
+        online_origin,
+    };
+    let notices = handle.clone();
+    let on_notice = move |notice: notify::Notice| {
+        let _ = notices.notification().builder().title("LexCraft").body(notice.text).show();
+    };
+    let asking = online.clone();
+    let on_needed = move |reason: sidecar::AccessReason| {
+        if let Some(online) = &asking {
+            online.needed(reason);
+        }
+    };
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed) {
+        Ok(server) => server,
+        Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
+            return Err("LexCraft è già aperto su questo computer.".into())
+        }
+        Err(sidecar::StartError::Exited { code, stderr }) => return Err(fail(format!("the server exited ({code:?}) before READY: {stderr}"))),
+        Err(error) => return Err(fail(format!("{error:?}"))),
+    };
+    if let Some(online) = &online {
+        online.attach(server.input());
+    }
+    let window = handle.get_webview_window("main").ok_or_else(|| fail("no main window".into()))?;
+    for (name, value) in window::exchange(server.port, &launch).map_err(fail)? {
+        window.set_cookie(window::window_cookie(name, value)).map_err(|e| fail(e.to_string()))?;
+    }
+    *port.lock().unwrap() = Some(server.port);
+    let page = Url::parse(&format!("http://127.0.0.1:{}/", server.port)).map_err(|e| fail(e.to_string()))?;
+    window.navigate(page).map_err(|e| fail(e.to_string()))?;
+    Ok(server)
+}
+
+/// The online sign-in, if this build has an origin and the keychain and config folder are there. Also placed in the
+/// slot the menu reads. A development run keeps its registration in its own data folder, not the computer's.
+fn start_online(handle: &AppHandle, service: &str) -> Option<(oauth::Origin, online::Online)> {
+    let origin = online::build_origin()?;
+    let config = dev_run().or_else(|| handle.path().app_config_dir().ok())?;
+    match online::Online::start(handle, origin.clone(), service, config) {
+        Ok(online) => {
+            let _ = handle.state::<OnlineSlot>().0.set(online.clone());
+            Some((origin, online))
+        }
+        Err(why) => {
+            eprintln!("[lexcraft] online: {why}");
+            None
+        }
+    }
+}
+
+/// The WebDriver's browser arguments, in a development run only (the UI smoke test, `scripts/ui-smoke.mjs`).
+/// msedgedriver turns on the WebView's remote debugging through WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, but wry always
+/// sets the WebView2 arguments itself, so the variable is not applied and the driver never attaches. In a development
+/// run they are added to wry's own defaults, which a window given arguments of its own no longer gets. A release build
+/// never reads the variable: its window is never opened to a debugger this way.
+fn driver_browser_args() -> Option<String> {
+    if !cfg!(windows) || dev_run().is_none() {
+        return None;
+    }
+    let extra = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().filter(|args| !args.trim().is_empty())?;
+    Some(format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection {extra}"))
+}
+
+/// A development run on a data folder of its own (LEXCRAFT_DATA_DIR, debug builds only): it touches nothing of the
+/// computer's own LexCraft (no login item, no question about the practices' folder). A release build never reads it.
+fn dev_run() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("LEXCRAFT_DATA_DIR").map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+/// Node, beside the shell's own executable, where Tauri puts an external binary. A development build may point
+/// elsewhere with LEXCRAFT_NODE; a release build never reads it.
+fn node_path() -> PathBuf {
+    if cfg!(debug_assertions) {
+        if let Some(path) = std::env::var_os("LEXCRAFT_NODE") {
+            return PathBuf::from(path);
+        }
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.with_file_name(if cfg!(windows) { "node.exe" } else { "node" })
+}
+
+/// A resource the app ships (src-tauri/resources, task 6). A development build may point elsewhere with
+/// LEXCRAFT_RESOURCES; a release build never reads it.
+fn resource(handle: &AppHandle, relative: &str) -> Result<PathBuf, String> {
+    if cfg!(debug_assertions) {
+        if let Some(dir) = std::env::var_os("LEXCRAFT_RESOURCES") {
+            return Ok(PathBuf::from(dir).join(relative));
+        }
+    }
+    handle.path().resource_dir().map(|dir| dir.join(relative)).map_err(|e| e.to_string())
+}
+
+/// Shows a message on the shell's own starting page (a local page, never the server's).
+fn show_on_start_page(handle: &AppHandle, message: &str) {
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.eval(&format!("document.querySelector('p').textContent = {};", js_string(message)));
+    }
+}
+
+/// A JavaScript string literal for any text.
+fn js_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '<' => out.push_str("\\u003c"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Whether the app runs from a place it cannot stay (macOS): a mounted disk image (/Volumes/…), or the random,
+/// read-only copy Gatekeeper runs a quarantined app from (App Translocation). A login item there would point at a
+/// path that goes away.
+fn unsettled(exe: &std::path::Path) -> bool {
+    cfg!(target_os = "macos") && (exe.starts_with("/Volumes") || exe.components().any(|part| part.as_os_str() == "AppTranslocation"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_disk_image_or_a_translocated_copy_is_no_place_for_a_login_item() {
+        use std::path::Path;
+        let on_mac = cfg!(target_os = "macos");
+        assert_eq!(super::unsettled(Path::new("/Volumes/LexCraft/LexCraft.app/Contents/MacOS/lexcraft")), on_mac);
+        assert_eq!(
+            super::unsettled(Path::new("/private/var/folders/x/T/AppTranslocation/0A1B/d/LexCraft.app/Contents/MacOS/lexcraft")),
+            on_mac
+        );
+        assert!(!super::unsettled(Path::new("/Applications/LexCraft.app/Contents/MacOS/lexcraft")));
+        assert!(!super::unsettled(Path::new("/Users/a/Applications/LexCraft.app/Contents/MacOS/lexcraft")));
+    }
+
+    #[test]
+    fn js_string_escapes_what_would_break_out() {
+        assert_eq!(super::js_string("a\"b\\c\nd</p>"), "\"a\\\"b\\\\c\\nd\\u003c/p>\"");
+        assert_eq!(super::js_string("è già aperto"), "\"è già aperto\"");
+    }
+}

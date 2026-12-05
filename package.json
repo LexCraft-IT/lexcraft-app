@@ -1,0 +1,14 @@
+{
+  "name": "lexcraft-app",
+  "private": true,
+  "version": "0.2.0",
+  "description": "LexCraft for the desktop: the shell that runs lexcraft-core's local server on an encrypted file, with lexcraft-web in its window",
+  "license": "MPL-2.0",
+  "scripts": {
+    "tauri": "tauri",
+    "test": "node --test scripts/tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6"
+  }
+}
