@@ -411,7 +411,9 @@ impl Worker {
             }
             Event::Needed(reason) => self.needed(reason),
             Event::SignIn => {
-                if self.holds_valid_access() {
+                // Signed in is a usable token or a kept refresh token: renewal waits for a search (G-678), so at start-up
+                // or after a pause only the refresh token says so.
+                if self.holds_valid_access() || self.current_refresh().is_some() {
                     // Already in: another sign-in would only put the grant at risk (see `run_sign_in`).
                     let ui = Arc::clone(&self.ui);
                     std::thread::spawn(move || ui.tell("Sei già collegato a LexCraft online."));
@@ -1125,6 +1127,17 @@ mod tests {
             assert_eq!(error, FlowError::TimedOut);
             assert_eq!(rig.worker.core.stored_client_id().is_some(), registration_stays, "keep_client={keep_client}");
         }
+    }
+
+    #[test]
+    fn the_menu_says_signed_in_with_a_kept_refresh_token_even_before_a_search() {
+        let mut rig = Rig::new(vec![], Some("OLD"), true);
+        rig.attach();
+        rig.worker.handle(Event::SignIn);
+        wait_until("the message", || !rig.ui.said.lock().unwrap().is_empty());
+        assert_eq!(rig.ui.said.lock().unwrap()[0], "Sei già collegato a LexCraft online.");
+        assert_eq!(rig.ui.confirmed.load(Ordering::SeqCst), 0);
+        assert!(rig.requests().is_empty());
     }
 
     #[test]
