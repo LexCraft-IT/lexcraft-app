@@ -4,6 +4,7 @@
 
 mod folders;
 mod key;
+mod mcp;
 mod notify;
 mod oauth;
 mod online;
@@ -348,6 +349,10 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let online = start_online(handle, &service);
     let online_origin = online.as_ref().map(|(origin, _)| origin.as_str().to_owned());
     let online = online.map(|(_, online)| online);
+    // The AI applications' connections (spec 2026-12-08-desktop-local-mcp-design, sections 5 and 7): the consent and the
+    // configuration are the shell's. The MCP process is launched by the AI application, with the node the app ships.
+    let launcher = resource(handle, mcp::SCRIPT_RESOURCE).ok().map(|script| mcp::Launcher { node: node_path(), script });
+    let mcp = mcp::Mcp::start(mcp::TauriHost::new(handle.clone()), launcher, data.clone());
     let paths = sidecar::Paths {
         node: node_path(),
         main: resource(handle, "server/main.cjs")?,
@@ -367,7 +372,9 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
             online.needed(reason);
         }
     };
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed) {
+    let routing = Arc::clone(&mcp);
+    let on_mcp = move |event: mcp::Event| routing.dispatch(event);
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_mcp) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
@@ -378,6 +385,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     if let Some(online) = &online {
         online.attach(server.input());
     }
+    mcp.attach(server.input());
     let window = handle.get_webview_window("main").ok_or_else(|| fail("no main window".into()))?;
     for (name, value) in window::exchange(server.port, &launch).map_err(fail)? {
         window.set_cookie(window::window_cookie(name, value)).map_err(|e| fail(e.to_string()))?;

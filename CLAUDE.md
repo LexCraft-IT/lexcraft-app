@@ -9,6 +9,7 @@ The people who develop here are lawyers first: say plainly when a change carries
 | Path | What |
 |---|---|
 | `src-tauri/` | the Rust shell (Tauri, pinned exactly in `Cargo.toml` and `Cargo.lock`); `oauth.rs` and `online.rs` are the sign-in to LexCraft online |
+| `src-tauri/src/mcp.rs` | the AI applications' connection to Work (T145): the native consent and the writing of the application's configuration; see the rule below |
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
@@ -60,6 +61,19 @@ npx tauri dev                                          # the window, on this com
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
+- **The AI applications' connection to Work (T145)** is the shell's, never the page's: the local server writes
+  `LEXCRAFT_MCP_CONNECT request=<id> client=<claude-desktop|claude-code|other> access=<full|read>` when the lawyer asks
+  in the page, and the shell asks him in a native dialog (the three application names are fixed Italian labels, never
+  text from the line; one dialog at a time, a second request is denied). On «Collega» it makes the token (32 random
+  bytes, base64url) and gives the server only its SHA-256 (`mcp-grant=…`); the token stays in memory until
+  `LEXCRAFT_MCP_GRANTED` (or `…_REFUSED`, which writes nothing). Then `mcpServers.lexcraft` goes into Claude desktop's
+  configuration (a copy `.lexcraft-backup` beside it, an atomic write, 0600, a symbolic link never followed, a file that
+  does not parse never touched), or `claude mcp add --scope user lexcraft …` runs (arguments as a list, never through a
+  shell), or the text to copy is saved as `<data>/mcp/<client>.txt` (0600) and shown in the file manager. A failure the
+  lawyer cannot mend by pasting sends `mcp-revoke=<connection>`. `LEXCRAFT_MCP_REVOKED` takes the entry out again. The
+  lines are read strictly (`mcp::parse_line`); no log line carries the token, its hash, a configuration or a path. The
+  contract is lexcraft-core's spec `2026-12-08-desktop-local-mcp-design`, sections 5 and 7. The MCP process itself
+  (`resources/mcp/lexcraft-mcp-local.mjs`) comes from lexcraft-mcp; without it in the build the shell denies the request.
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
 - **No client data, no signing material** in the repository. Signing arrives with M5 (G-655).
