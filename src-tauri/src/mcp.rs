@@ -28,6 +28,11 @@ use std::time::{Duration, Instant};
 pub const ENTRY_NAME: &str = "lexcraft";
 /// Where the MCP process the app ships lives, under the resources.
 pub const SCRIPT_RESOURCE: &str = "mcp/lexcraft-mcp-local.mjs";
+/// The folder of the shell's own files for the AI applications, under the app's data folder: the token files and the
+/// text to copy. 0700.
+const MCP_FOLDER: &str = "mcp";
+/// The token of a connection lives in `<data>/mcp/token-<client>`, 0600; the configuration names the file, never the token.
+const TOKEN_FILE_PREFIX: &str = "token-";
 /// The copy of Claude desktop's configuration, beside it (spec section 7).
 const BACKUP_SUFFIX: &str = ".lexcraft-backup";
 /// A configuration larger than this is not one the shell edits.
@@ -270,12 +275,13 @@ pub struct Launcher {
     pub script: PathBuf,
 }
 
-/// `{ command, args, env }` of spec section 7. None when a path is not text.
-pub fn entry_value(launcher: &Launcher, token: &str, address: &str) -> Option<Value> {
+/// `{ command, args, env }` of spec section 7, with the token's file in place of the token: no configuration, command
+/// line or text to copy ever holds the token itself. None when a path is not text.
+pub fn entry_value(launcher: &Launcher, token_file: &Path, address: &str) -> Option<Value> {
     Some(json!({
         "command": launcher.node.to_str()?,
         "args": [launcher.script.to_str()?],
-        "env": { "LEXCRAFT_MCP_TOKEN": token, "LEXCRAFT_MCP_ADDRESS": address },
+        "env": { "LEXCRAFT_MCP_TOKEN_FILE": token_file.to_str()?, "LEXCRAFT_MCP_ADDRESS": address },
     }))
 }
 
@@ -420,7 +426,7 @@ pub fn remove_entry(path: &Path) -> Result<(), ConfigError> {
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// `mcp add --scope user lexcraft -e … -e … -- <node> <script>`, as a list of arguments (never through a shell).
-pub fn code_add_args(launcher: &Launcher, token: &str, address: &str) -> Option<Vec<String>> {
+pub fn code_add_args(launcher: &Launcher, token_file: &Path, address: &str) -> Option<Vec<String>> {
     Some(
         [
             "mcp",
@@ -429,7 +435,7 @@ pub fn code_add_args(launcher: &Launcher, token: &str, address: &str) -> Option<
             "user",
             ENTRY_NAME,
             "-e",
-            &format!("LEXCRAFT_MCP_TOKEN={token}"),
+            &format!("LEXCRAFT_MCP_TOKEN_FILE={}", token_file.to_str()?),
             "-e",
             &format!("LEXCRAFT_MCP_ADDRESS={address}"),
             "--",
@@ -464,11 +470,29 @@ pub fn code_command_text(args: &[String], windows: bool) -> String {
     std::iter::once("claude".to_owned()).chain(args.iter().map(|arg| quote(arg, windows))).collect::<Vec<_>>().join(" ")
 }
 
-/// `claude` in these folders, in order: the executable file of that name (on Windows only `claude.exe`: a `.cmd` is
-/// never run, a batch file reads its arguments through the command interpreter).
-pub fn find_in(dirs: impl IntoIterator<Item = PathBuf>, windows: bool) -> Option<PathBuf> {
+/// `claude` in these folders, in order: the executable file of that name that `trusted` accepts (on Windows only
+/// `claude.exe`: a `.cmd` is never run, a batch file reads its arguments through the command interpreter).
+pub fn find_in(dirs: impl IntoIterator<Item = PathBuf>, windows: bool, trusted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let name = if windows { "claude.exe" } else { "claude" };
-    dirs.into_iter().map(|dir| dir.join(name)).find(|candidate| is_executable(candidate))
+    dirs.into_iter().map(|dir| dir.join(name)).find(|candidate| is_executable(candidate) && trusted(candidate))
+}
+
+/// Whether a program the shell is about to run with a connection's address is one only the user (or root) could have
+/// put there: a regular file, after any symbolic link, and its folder and the link's folder, all owned by `uid` or by
+/// root and writable by neither the group nor everyone. A `claude` in a folder another program can write to is not
+/// run: the lawyer is given the command to copy instead.
+#[cfg(unix)]
+pub fn trusted_executable(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let sound = |meta: &fs::Metadata| (meta.uid() == uid || meta.uid() == 0) && meta.mode() & 0o022 == 0;
+    let Ok(resolved) = fs::canonicalize(path) else { return false };
+    let Ok(file) = fs::metadata(&resolved) else { return false };
+    if !file.is_file() || !sound(&file) {
+        return false;
+    }
+    let folders = [path.parent(), resolved.parent()];
+    let verdict = folders.into_iter().flatten().all(|dir| fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && sound(&meta)));
+    verdict
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -514,8 +538,8 @@ fn run_program(program: &Path, args: &[String], timeout: Duration) -> bool {
 
 /// Everything the flow asks of the system, so that a test can stand in for it.
 pub trait Host: Send + Sync + 'static {
-    /// A native dialog with two buttons; true for the first. Blocks.
-    fn ask(&self, title: &str, text: &str, yes: &str, no: &str) -> bool;
+    /// The consent dialog (`CONSENT_BUTTONS`); true only when the lawyer pressed «Collega». Blocks.
+    fn ask(&self, title: &str, text: &str) -> bool;
     /// A native dialog with one button. Blocks.
     fn tell(&self, title: &str, text: &str);
     /// Shows a file in the system's file manager.
@@ -540,16 +564,30 @@ impl TauriHost {
 
 const DIALOG_TITLE: &str = "LexCraft";
 
+/// The consent's three buttons, in the order the dialog shows them. The first is the one Return presses (the dialog
+/// plugin cannot name another default), so it is the refusal; the second is the only way to accept; the third is what
+/// Escape or the window's close button answers. Three, not two, because the plugin turns a dismissed two-button dialog
+/// into its second label: with «Annulla» first and «Collega» second, closing the dialog would have accepted.
+pub const CONSENT_BUTTONS: [&str; 3] = ["Non collegare", "Collega", "Annulla"];
+
+/// Whether a dialog's answer is a yes: only the click on «Collega». Anything else, a dismissed dialog included, is not.
+pub fn accepted(result: &tauri_plugin_dialog::MessageDialogResult) -> bool {
+    matches!(result, tauri_plugin_dialog::MessageDialogResult::Custom(label) if label == CONSENT_BUTTONS[1])
+}
+
 impl Host for TauriHost {
-    fn ask(&self, title: &str, text: &str, yes: &str, no: &str) -> bool {
+    fn ask(&self, title: &str, text: &str) -> bool {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-        self.handle
+        let [default, accept, dismiss] = CONSENT_BUTTONS;
+        let result = self
+            .handle
             .dialog()
             .message(text)
             .title(title)
             .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
-            .blocking_show()
+            .buttons(MessageDialogButtons::YesNoCancelCustom(default.into(), accept.into(), dismiss.into()))
+            .blocking_show_with_result();
+        accepted(&result)
     }
 
     fn tell(&self, title: &str, text: &str) {
@@ -578,7 +616,16 @@ impl Host for TauriHost {
         if cfg!(not(windows)) {
             dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
-        find_in(dirs.into_iter().filter(|dir| dir.is_absolute()), cfg!(windows))
+        // Run only what the user (or root) alone could have put there; the user is the owner of the home folder.
+        #[cfg(unix)]
+        let trusted = {
+            use std::os::unix::fs::MetadataExt;
+            let uid = fs::metadata(self.handle.path().home_dir().ok()?).ok()?.uid();
+            move |path: &Path| trusted_executable(path, uid)
+        };
+        #[cfg(not(unix))]
+        let trusted = |_: &Path| true;
+        find_in(dirs.into_iter().filter(|dir| dir.is_absolute()), cfg!(windows), trusted)
     }
 
     fn run(&self, program: &Path, args: &[String]) -> bool {
@@ -654,7 +701,9 @@ impl Drop for DialogGuard<'_> {
 impl<H: Host> Mcp<H> {
     /// Without its worker: `dispatch` runs events on the calling thread (what the tests use).
     pub fn new(host: H, launcher: Option<Launcher>, data: PathBuf) -> Arc<Self> {
-        Arc::new(Mcp {
+        // The token's file is named in the configuration by an absolute path.
+        let data = std::path::absolute(&data).unwrap_or(data);
+        let mcp = Mcp {
             host,
             launcher,
             data,
@@ -664,7 +713,12 @@ impl<H: Host> Mcp<H> {
             own_revokes: Mutex::default(),
             writing: Mutex::new(()),
             worker: OnceLock::new(),
-        })
+        };
+        // The text to copy is for one use: the next launch deletes what an earlier one left.
+        for client in [Client::ClaudeDesktop, Client::ClaudeCode, Client::Other] {
+            let _ = fs::remove_file(mcp.hand_over_path(client));
+        }
+        Arc::new(mcp)
     }
 
     /// As `new`, with one worker thread that takes the events but the consent in order, so a `REVOKED` never overtakes
@@ -736,7 +790,7 @@ impl<H: Host> Mcp<H> {
             );
             return;
         }
-        if !self.host.ask("Collega la tua app AI", &consent_text(client, access), "Collega", "Annulla") {
+        if !self.host.ask("Collega la tua app AI", &consent_text(client, access)) {
             self.send(&deny_line(request));
             return;
         }
@@ -763,7 +817,8 @@ impl<H: Host> Mcp<H> {
         }
     }
 
-    /// The server kept no grant: the token was written nowhere, so it is only forgotten.
+    /// The server kept no grant: the token was written nowhere (its file is written only on GRANTED), so it is only
+    /// forgotten. A token file already there belongs to an earlier, live connection of the same application: it stays.
     fn refused(&self, request: &str) {
         if lock(&self.pending).remove(request).is_some() {
             note("the server kept no grant");
@@ -774,10 +829,18 @@ impl<H: Host> Mcp<H> {
     fn granted(&self, request: &str, connection: &str, address: &str) {
         let Some(held) = lock(&self.pending).remove(request) else { return };
         let client = held.client;
-        let entry = self.launcher.as_ref().and_then(|launcher| entry_value(launcher, &held.token, address));
+        // The token goes to its file first and nowhere else: every configuration below names the file.
+        let token_file = self.token_path(client);
+        let written = self.private_folder().is_some() && atomic_write(&token_file, held.token.as_bytes()).is_ok();
+        if !written {
+            note("the token's file could not be written: revoked");
+            self.give_up(connection, client, "Non sono riuscito a salvare la chiave del collegamento.");
+            return;
+        }
+        let entry = self.launcher.as_ref().and_then(|launcher| entry_value(launcher, &token_file, address));
         let Some(entry) = entry else {
             note("no entry: revoked");
-            self.give_up(connection, "Non sono riuscito a preparare la configurazione.");
+            self.give_up(connection, client, "Non sono riuscito a preparare la configurazione.");
             return;
         };
         let _one_writer = lock(&self.writing);
@@ -800,9 +863,9 @@ impl<H: Host> Mcp<H> {
                 }
             }
             Client::ClaudeCode => {
-                let args = self.launcher.as_ref().and_then(|launcher| code_add_args(launcher, &held.token, address));
+                let args = self.launcher.as_ref().and_then(|launcher| code_add_args(launcher, &token_file, address));
                 let Some(args) = args else {
-                    self.give_up(connection, "Non sono riuscito a preparare il comando di Claude Code.");
+                    self.give_up(connection, client, "Non sono riuscito a preparare il comando di Claude Code.");
                     return;
                 };
                 match self.host.find_claude() {
@@ -818,7 +881,7 @@ impl<H: Host> Mcp<H> {
                             self.host.tell(DIALOG_TITLE, "Claude Code è collegato al tuo Work. Apri una nuova sessione di Claude Code per usarlo.");
                         } else {
                             note("claude mcp add failed: revoked");
-                            self.give_up(connection, "Il comando di Claude Code («claude mcp add») non è andato a buon fine.");
+                            self.give_up(connection, client, "Il comando di Claude Code («claude mcp add») non è andato a buon fine.");
                         }
                     }
                 }
@@ -831,12 +894,14 @@ impl<H: Host> Mcp<H> {
     }
 
     /// The connection is taken back: no application holds it. The server is told, the lawyer too.
-    fn give_up(&self, connection: &str, reason: &str) {
-        self.revoke_own(connection);
+    fn give_up(&self, connection: &str, client: Client, reason: &str) {
+        self.revoke_own(connection, client);
         self.host.tell(DIALOG_TITLE, &format!("{reason} Il collegamento è stato annullato: puoi riprovare da Impostazioni."));
     }
 
-    fn revoke_own(&self, connection: &str) {
+    fn revoke_own(&self, connection: &str, client: Client) {
+        // No application holds this connection: its token's file goes too.
+        let _ = fs::remove_file(self.token_path(client));
         {
             let mut own = lock(&self.own_revokes);
             if own.len() == MAX_OWN_REVOKES {
@@ -854,33 +919,51 @@ impl<H: Host> Mcp<H> {
     fn hand_over(&self, connection: &str, client: Client, reason: &str, body: &str) {
         let path = self.hand_over_path(client);
         let content = format!(
-            "LexCraft: collegamento di {}\n\n{reason}\n\nQuesto file contiene la chiave del collegamento: cancellalo dopo averlo usato.\n\n{body}\n",
+            "LexCraft: collegamento di {}\n\n{reason}\n\n{body}\n\nLa chiave del collegamento non è in questo file: sta nel file indicato nella voce, che non va cancellato né condiviso.\n",
             client.label()
         );
-        let saved = path.parent().is_some_and(|dir| fs::create_dir_all(dir).is_ok()) && atomic_write(&path, content.as_bytes()).is_ok();
+        let saved = self.private_folder().is_some() && atomic_write(&path, content.as_bytes()).is_ok();
         if !saved {
             note("the text to copy could not be saved: revoked");
-            self.give_up(connection, &format!("{reason} E non sono riuscito a salvare le istruzioni."));
+            self.give_up(connection, client, &format!("{reason} E non sono riuscito a salvare le istruzioni."));
             return;
         }
         self.host.reveal(&path);
         self.host.tell(
             DIALOG_TITLE,
             &format!(
-                "{reason}\n\nHo salvato qui le istruzioni da copiare:\n{}\n\nIl file contiene la chiave del collegamento: cancellalo dopo averlo usato.",
+                "{reason}\n\nHo salvato qui le istruzioni da copiare:\n{}",
                 path.display()
             ),
         );
     }
 
     fn hand_over_path(&self, client: Client) -> PathBuf {
-        self.data.join("mcp").join(format!("{}.txt", client.name()))
+        self.data.join(MCP_FOLDER).join(format!("{}.txt", client.name()))
+    }
+
+    fn token_path(&self, client: Client) -> PathBuf {
+        self.data.join(MCP_FOLDER).join(format!("{TOKEN_FILE_PREFIX}{}", client.name()))
+    }
+
+    /// `<data>/mcp`, made if it is not there and 0700 in any case (a folder that already existed is narrowed too).
+    /// None when it cannot be made private.
+    fn private_folder(&self) -> Option<PathBuf> {
+        let folder = self.data.join(MCP_FOLDER);
+        fs::create_dir_all(&folder).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).ok()?;
+        }
+        folder.is_dir().then_some(folder)
     }
 
     /// The lawyer revoked a connection in the page (or the shell did, `revoke_own`): the entry goes out of the
     /// application's configuration when it can, and what it cannot is told.
     fn revoked(&self, connection: &str, client: Client) {
         let _ = fs::remove_file(self.hand_over_path(client));
+        let _ = fs::remove_file(self.token_path(client));
         {
             let mut own = lock(&self.own_revokes);
             if let Some(at) = own.iter().position(|id| id == connection) {
@@ -1080,8 +1163,9 @@ mod tests {
         Launcher { node: "/Applications/LexCraft.app/Contents/MacOS/node".into(), script: "/Applications/LexCraft.app/Contents/Resources/mcp/lexcraft-mcp-local.mjs".into() }
     }
 
-    fn entry(token: &str) -> Value {
-        entry_value(&launcher(), token, "/data/mcp.sock").unwrap()
+    /// The entry, naming the token's file `/data/mcp/token-<name>`.
+    fn entry(name: &str) -> Value {
+        entry_value(&launcher(), Path::new(&format!("/data/mcp/token-{name}")), "/data/mcp.sock").unwrap()
     }
 
     fn read_json(path: &Path) -> Value {
@@ -1095,7 +1179,7 @@ mod tests {
             json!({
                 "command": "/Applications/LexCraft.app/Contents/MacOS/node",
                 "args": ["/Applications/LexCraft.app/Contents/Resources/mcp/lexcraft-mcp-local.mjs"],
-                "env": { "LEXCRAFT_MCP_TOKEN": "T", "LEXCRAFT_MCP_ADDRESS": "/data/mcp.sock" },
+                "env": { "LEXCRAFT_MCP_TOKEN_FILE": "/data/mcp/token-T", "LEXCRAFT_MCP_ADDRESS": "/data/mcp.sock" },
             })
         );
     }
@@ -1264,11 +1348,11 @@ mod tests {
 
     #[test]
     fn claude_codes_command_is_a_list_of_arguments() {
-        let args = code_add_args(&launcher(), "TOK", "/data/mcp.sock").unwrap();
+        let args = code_add_args(&launcher(), Path::new("/data/mcp/token-claude-code"), "/data/mcp.sock").unwrap();
         assert_eq!(
             args,
             [
-                "mcp", "add", "--scope", "user", "lexcraft", "-e", "LEXCRAFT_MCP_TOKEN=TOK", "-e", "LEXCRAFT_MCP_ADDRESS=/data/mcp.sock", "--",
+                "mcp", "add", "--scope", "user", "lexcraft", "-e", "LEXCRAFT_MCP_TOKEN_FILE=/data/mcp/token-claude-code", "-e", "LEXCRAFT_MCP_ADDRESS=/data/mcp.sock", "--",
                 "/Applications/LexCraft.app/Contents/MacOS/node", "/Applications/LexCraft.app/Contents/Resources/mcp/lexcraft-mcp-local.mjs",
             ]
         );
@@ -1278,15 +1362,21 @@ mod tests {
     #[test]
     fn the_command_to_copy_is_quoted_for_the_terminal() {
         let spaced = Launcher { node: "/Applications/My LexCraft.app/node".into(), script: "/it's/x.mjs".into() };
-        let args = code_add_args(&spaced, "TOK", "/data dir/mcp.sock").unwrap();
+        let args = code_add_args(&spaced, Path::new("/data dir/mcp/token-claude-code"), "/data dir/mcp.sock").unwrap();
         let unix = code_command_text(&args, false);
-        assert!(unix.starts_with("claude mcp add --scope user lexcraft -e LEXCRAFT_MCP_TOKEN=TOK -e 'LEXCRAFT_MCP_ADDRESS=/data dir/mcp.sock' -- "));
+        assert!(unix.starts_with("claude mcp add --scope user lexcraft -e 'LEXCRAFT_MCP_TOKEN_FILE=/data dir/mcp/token-claude-code' -e 'LEXCRAFT_MCP_ADDRESS=/data dir/mcp.sock' -- "));
         assert!(unix.ends_with("'/Applications/My LexCraft.app/node' '/it'\\''s/x.mjs'"));
         let windows = Launcher { node: r"C:\Program Files\LexCraft\node.exe".into(), script: r"C:\Program Files\LexCraft\resources\mcp\lexcraft-mcp-local.mjs".into() };
-        let args = code_add_args(&windows, "TOK", r"\\.\pipe\lexcraft-mcp-ab12").unwrap();
+        let args = code_add_args(&windows, Path::new(r"C:\Users\a\AppData\Local\it.lexcraft.app\mcp\token-claude-code"), r"\\.\pipe\lexcraft-mcp-ab12").unwrap();
         let text = code_command_text(&args, true);
-        assert!(text.contains(r"-e LEXCRAFT_MCP_ADDRESS=\\.\pipe\lexcraft-mcp-ab12 -- "));
+        assert!(text.contains(r"-e LEXCRAFT_MCP_TOKEN_FILE=C:\Users\a\AppData\Local\it.lexcraft.app\mcp\token-claude-code -e LEXCRAFT_MCP_ADDRESS=\\.\pipe\lexcraft-mcp-ab12 -- "));
         assert!(text.ends_with(r#""C:\Program Files\LexCraft\node.exe" "C:\Program Files\LexCraft\resources\mcp\lexcraft-mcp-local.mjs""#));
+    }
+
+    #[cfg(unix)]
+    fn our_uid(dir: &Dir) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&dir.0).unwrap().uid()
     }
 
     #[cfg(unix)]
@@ -1298,11 +1388,61 @@ mod tests {
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
         fs::write(a.join("claude"), "#!/bin/sh\n").unwrap(); // not executable
-        assert_eq!(find_in([a.clone(), b.clone()], false), None);
+        assert_eq!(find_in([a.clone(), b.clone()], false, |_| true), None);
         fs::write(b.join("claude"), "#!/bin/sh\n").unwrap();
         fs::set_permissions(b.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(find_in([a.clone(), b.clone()], false), Some(b.join("claude")));
-        assert_eq!(find_in([a, b], true), None, "on Windows only claude.exe counts");
+        assert_eq!(find_in([a.clone(), b.clone()], false, |_| true), Some(b.join("claude")));
+        assert_eq!(find_in([a.clone(), b.clone()], false, |_| false), None, "what is not trusted is skipped");
+        assert_eq!(find_in([a, b], true, |_| true), None, "on Windows only claude.exe counts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_is_run_only_when_the_user_alone_could_have_put_it_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new();
+        let uid = our_uid(&dir);
+        let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        let folder = dir.join("bin");
+        fs::create_dir_all(&folder).unwrap();
+        mode(&folder, 0o755);
+        let claude = folder.join("claude");
+        fs::write(&claude, "#!/bin/sh\n").unwrap();
+        mode(&claude, 0o755);
+        assert!(trusted_executable(&claude, uid), "ours, nobody else may write");
+        assert!(!trusted_executable(&claude, uid.wrapping_add(1)) || uid == 0, "owned by someone else");
+        // The file writable by the group or everyone.
+        for bad in [0o775, 0o757, 0o777] {
+            mode(&claude, bad);
+            assert!(!trusted_executable(&claude, uid), "file {bad:o}");
+        }
+        mode(&claude, 0o755);
+        // The folder writable by the group or everyone.
+        for bad in [0o775, 0o757, 0o777] {
+            mode(&folder, bad);
+            assert!(!trusted_executable(&claude, uid), "folder {bad:o}");
+        }
+        mode(&folder, 0o755);
+        assert!(trusted_executable(&claude, uid));
+        // Not a regular file.
+        let as_dir = dir.join("d");
+        fs::create_dir_all(as_dir.join("claude")).unwrap();
+        assert!(!trusted_executable(&as_dir.join("claude"), uid));
+        assert!(!trusted_executable(&dir.join("nothing"), uid));
+        // A link is judged by where it leads and by its own folder: a good target through a link in a bad folder is refused.
+        let loose = dir.join("loose");
+        fs::create_dir_all(&loose).unwrap();
+        mode(&loose, 0o777);
+        std::os::unix::fs::symlink(&claude, loose.join("claude")).unwrap();
+        assert!(!trusted_executable(&loose.join("claude"), uid));
+        let tight = dir.join("tight");
+        fs::create_dir_all(&tight).unwrap();
+        mode(&tight, 0o755);
+        std::os::unix::fs::symlink(&claude, tight.join("claude")).unwrap();
+        assert!(trusted_executable(&tight.join("claude"), uid));
+        // ... and a bad target through a link in a good folder too.
+        mode(&claude, 0o777);
+        assert!(!trusted_executable(&tight.join("claude"), uid));
     }
 
     #[cfg(unix)]
@@ -1355,9 +1495,8 @@ mod tests {
     struct Fake(Arc<World>);
 
     impl Host for Fake {
-        fn ask(&self, _title: &str, text: &str, yes: &str, no: &str) -> bool {
+        fn ask(&self, _title: &str, text: &str) -> bool {
             assert!(text.starts_with("Collegare "));
-            assert_eq!((yes, no), ("Collega", "Annulla"));
             self.0.asked.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = self.0.gate.lock().unwrap().take() {
                 let _ = gate.recv_timeout(Duration::from_secs(10));
@@ -1438,8 +1577,16 @@ mod tests {
         rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
         assert!(lock(&rig.mcp.pending).is_empty());
         let value = read_json(&rig.config);
-        assert_eq!(value["mcpServers"]["lexcraft"]["env"], json!({ "LEXCRAFT_MCP_TOKEN": token, "LEXCRAFT_MCP_ADDRESS": "/data/mcp.sock" }));
+        let token_file = rig.data.join("mcp").join("token-claude-desktop");
+        assert_eq!(
+            value["mcpServers"]["lexcraft"]["env"],
+            json!({ "LEXCRAFT_MCP_TOKEN_FILE": token_file.to_str().unwrap(), "LEXCRAFT_MCP_ADDRESS": "/data/mcp.sock" })
+        );
         assert_eq!(value["mcpServers"]["lexcraft"]["command"], "/app/node");
+        // The token is in its file and in no other file of the rig, the configuration included.
+        assert_eq!(fs::read_to_string(&token_file).unwrap(), token);
+        assert!(!fs::read_to_string(&rig.config).unwrap().contains(&token));
+        assert!(!fs::read_to_string(backup_path(&rig.config)).unwrap_or_default().contains(&token));
         assert_eq!(rig.sink.lines().len(), 1, "no revocation");
         assert_eq!(rig.told().len(), 1);
         assert!(rig.told()[0].starts_with("Claude (app da scrivania) è collegata"));
@@ -1514,7 +1661,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&rig.config).unwrap(), "{ broken", "left as it was");
         let file = rig.data.join("mcp").join("claude-desktop.txt");
         let text = fs::read_to_string(&file).unwrap();
-        assert!(text.contains(&token) && text.contains("\"lexcraft\": {") && text.contains("mcpServers"));
+        assert!(!text.contains(&token), "the text to copy never holds the token");
+        assert!(text.contains("LEXCRAFT_MCP_TOKEN_FILE") && text.contains("\"lexcraft\": {") && text.contains("mcpServers"));
+        assert_eq!(fs::read_to_string(rig.data.join("mcp").join("token-claude-desktop")).unwrap(), token);
         assert_eq!(*rig.world.revealed.lock().unwrap(), [file.clone()]);
         assert!(rig.told()[0].contains("non l'ho toccato") && rig.told()[0].contains(&file.display().to_string()));
         assert!(!rig.told()[0].contains(&token), "the dialog never shows the key");
@@ -1543,12 +1692,13 @@ mod tests {
     #[test]
     fn a_text_that_cannot_be_saved_takes_the_connection_back() {
         let rig = rig();
-        // A file where the folder should be.
-        fs::write(rig.data.join("mcp"), "x").unwrap();
+        // A folder where the text's file should be: the token's file is written, the text cannot be.
+        fs::create_dir_all(rig.data.join("mcp").join("other.txt")).unwrap();
         rig.connect(REQUEST, Client::Other, Access::Full);
         rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
         assert_eq!(rig.sink.lines().last().unwrap(), &revoke_line(CONNECTION));
         assert!(rig.told()[0].contains("annullato"));
+        assert!(!rig.data.join("mcp").join("token-other").exists(), "the connection is gone, so is its token");
         // The server's echo of that revocation is not acted on.
         let told = rig.told().len();
         rig.mcp.process(Event::Revoked { connection: CONNECTION.into(), client: Client::Other });
@@ -1567,7 +1717,10 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0], code_remove_args(), "an older entry first");
         assert_eq!(runs[1][..5], ["mcp", "add", "--scope", "user", "lexcraft"]);
-        assert!(runs[1].contains(&format!("LEXCRAFT_MCP_TOKEN={token}")));
+        let token_file = rig.data.join("mcp").join("token-claude-code");
+        assert!(runs[1].contains(&format!("LEXCRAFT_MCP_TOKEN_FILE={}", token_file.display())));
+        assert!(runs.iter().flatten().all(|arg| !arg.contains(&token)), "the token is on no command line");
+        assert_eq!(fs::read_to_string(&token_file).unwrap(), token);
         assert!(runs[1].contains(&"LEXCRAFT_MCP_ADDRESS=/data/mcp.sock".to_owned()));
         assert_eq!(rig.sink.lines().len(), 1);
         assert!(rig.told()[0].starts_with("Claude Code è collegato"));
@@ -1598,7 +1751,7 @@ mod tests {
         let token = rig.token_of(REQUEST);
         rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
         let text = fs::read_to_string(rig.data.join("mcp").join("claude-code.txt")).unwrap();
-        assert!(text.contains("claude mcp add --scope user lexcraft") && text.contains(&token));
+        assert!(text.contains("claude mcp add --scope user lexcraft") && text.contains("LEXCRAFT_MCP_TOKEN_FILE=") && !text.contains(&token));
         assert!(rig.world.runs.lock().unwrap().is_empty());
         assert_eq!(rig.sink.lines().len(), 1);
     }
@@ -1629,6 +1782,101 @@ mod tests {
         // Claude Code is not there to ask.
         rig.mcp.process(Event::Revoked { connection: CONNECTION.into(), client: Client::ClaudeCode });
         assert_eq!(rig.told().len(), 2);
+    }
+
+    #[test]
+    fn the_consents_default_button_is_the_refusal_and_only_one_click_accepts() {
+        use tauri_plugin_dialog::MessageDialogResult as R;
+        // Return presses the first button, Escape and the close button answer the third: neither accepts.
+        assert_eq!(CONSENT_BUTTONS, ["Non collegare", "Collega", "Annulla"]);
+        assert!(!accepted(&R::Custom(CONSENT_BUTTONS[0].into())));
+        assert!(accepted(&R::Custom(CONSENT_BUTTONS[1].into())));
+        assert!(!accepted(&R::Custom(CONSENT_BUTTONS[2].into())));
+        for other in [R::Cancel, R::Ok, R::Yes, R::No, R::Custom(String::new()), R::Custom("collega".into()), R::Custom("Collega ".into())] {
+            assert!(!accepted(&other), "{other:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_is_in_a_private_file_in_a_private_folder_even_when_the_folder_was_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = rig();
+        let folder = rig.data.join("mcp");
+        fs::create_dir_all(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        rig.connect(REQUEST, Client::Other, Access::Full);
+        let token = rig.token_of(REQUEST);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&folder), 0o700);
+        let file = folder.join("token-other");
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(fs::read_to_string(&file).unwrap(), token);
+        // Nothing else in the folder holds it, and no temporary file is left.
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path() != file {
+                assert!(!fs::read_to_string(entry.path()).unwrap().contains(&token), "{:?}", entry.file_name());
+            }
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "the token's file and the text to copy");
+    }
+
+    #[test]
+    fn a_revocation_takes_the_token_file_and_the_text_away_but_a_refusal_leaves_an_earlier_one() {
+        let rig = rig();
+        let file = rig.data.join("mcp").join("token-claude-desktop");
+        rig.connect(REQUEST, Client::ClaudeDesktop, Access::Full);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        assert!(file.is_file());
+        // A later request of the same application that the server does not keep: the live connection's file stays.
+        rig.connect(OTHER_REQUEST, Client::ClaudeDesktop, Access::Full);
+        let before = fs::read_to_string(&file).unwrap();
+        rig.mcp.process(Event::Refused { request: OTHER_REQUEST.into() });
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        // The lawyer revokes it in the page.
+        rig.mcp.process(Event::Revoked { connection: CONNECTION.into(), client: Client::ClaudeDesktop });
+        assert!(!file.exists());
+        assert!(!rig.data.join("mcp").join("claude-desktop.txt").exists());
+    }
+
+    #[test]
+    fn a_connection_given_up_leaves_no_token_file() {
+        let rig = rig();
+        *rig.world.claude.lock().unwrap() = Some("/bin/claude".into());
+        rig.world.run_ok.store(false, Ordering::SeqCst);
+        rig.connect(REQUEST, Client::ClaudeCode, Access::Full);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        assert!(!rig.data.join("mcp").join("token-claude-code").exists());
+        assert_eq!(rig.sink.lines().last().unwrap(), &revoke_line(CONNECTION));
+    }
+
+    #[test]
+    fn a_token_file_that_cannot_be_written_takes_the_connection_back_and_writes_no_configuration() {
+        let rig = rig();
+        // A file where the folder should be.
+        fs::write(rig.data.join("mcp"), "x").unwrap();
+        rig.connect(REQUEST, Client::ClaudeDesktop, Access::Full);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        assert_eq!(rig.sink.lines().last().unwrap(), &revoke_line(CONNECTION));
+        assert!(!rig.config.exists());
+        assert!(rig.told()[0].contains("chiave") && rig.told()[0].contains("annullato"));
+    }
+
+    #[test]
+    fn the_next_launch_deletes_the_text_to_copy_and_keeps_the_token_files() {
+        let rig = rig();
+        let folder = rig.data.join("mcp");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["claude-desktop.txt", "claude-code.txt", "other.txt", "token-other", "token-claude-code"] {
+            fs::write(folder.join(name), "x").unwrap();
+        }
+        let again = Mcp::new(Fake(Arc::clone(&rig.world)), None, rig.data.clone());
+        drop(again);
+        let mut left: Vec<_> = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["token-claude-code", "token-other"]);
     }
 
     #[test]
