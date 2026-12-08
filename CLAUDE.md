@@ -47,7 +47,7 @@ npx tauri dev                                          # the window, on this com
   The sign-in runs in the system browser (OAuth, PKCE S256, a loopback listener on 127.0.0.1 that answers one
   `GET /callback` and checks `state` and `iss`). The refresh token lives in the keychain (the database key's service,
   account `online-refresh`), never on disk and never sent to the server; the access token lives in memory and on the
-  server's stdin (`access=<token> expires=<unix>`, `access=` to sign out). One worker thread does every refresh:
+  server's stdin (`access=<token> expires=<unix>`, `access=` to sign out). The access token is renewed only when the server asks for one, for a search or the glosse (G-678): never at start-up, never on a timer; the server holds the request a few seconds for it, and with no refresh token kept the shell answers `access=` at once. The glosse ask with `reason=quiet`, which never opens a sign-in. A sign-in made with no refresh token kept registers the device again (LexCraft online deletes a registration thirty days after its connection was revoked). One worker thread does every refresh:
   refresh tokens rotate and a reused one revokes the grant, so two refreshes at once would sign the lawyer out.
   The sign-in starts from the page too (G-659, contract section 7): the web's «Collega» makes the local server write
   `LEXCRAFT_ACCESS_NEEDED reason=user`, and the shell opens the browser at once, with no native dialog (the menu item

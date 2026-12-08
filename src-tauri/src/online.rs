@@ -13,7 +13,7 @@ use crate::sidecar::{access_lines, AccessReason, ServerInput, SIGNED_OUT_LINE};
 use keyring_core::{Entry, Error as KeyringError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,20 +21,12 @@ use std::time::{Duration, Instant};
 pub const ACCOUNT: &str = "online-refresh";
 /// The file in the app's config folder that remembers this device's registration (not a secret).
 const CLIENT_FILE: &str = "online-client.json";
-/// The access token is renewed this long before it ends.
-const REFRESH_MARGIN: u64 = 60;
-/// The soonest a renewal is planned, whatever the token's lifetime.
-const MIN_REFRESH_DELAY: u64 = 30;
-/// After a renewal that failed for a reason that may pass (no network, a 5xx).
-const RETRY_AFTER: u64 = 60;
 /// The sign-in's dialog, when the server asks for it, comes at most this often.
 const PROMPT_EVERY: Duration = Duration::from_secs(120);
 /// The page's «Collega» (`reason=user`) starts a sign-in at most this often.
 const USER_EVERY: Duration = Duration::from_secs(2);
 /// A `refused` answer does not renew again within this time of the last renewal.
 const REFUSED_GAP: Duration = Duration::from_secs(10);
-/// The worker looks at the clock at least this often, so that a computer that slept renews on waking.
-const TICK: Duration = Duration::from_secs(30);
 
 /// The build's origin (`LEXCRAFT_ONLINE_ORIGIN`, set when the app is built); the online features exist only with it.
 /// A value that is not a bare https origin is as good as none, and the build refuses a value that is not https.
@@ -354,12 +346,6 @@ impl Online {
     }
 }
 
-/// Seconds until an access token ending at `expires_at` should be renewed: a minute before it ends, never sooner than
-/// half a minute from now.
-fn refresh_delay(expires_at: u64, now: u64) -> u64 {
-    expires_at.saturating_sub(now).saturating_sub(REFRESH_MARGIN).max(MIN_REFRESH_DELAY)
-}
-
 /// The access token in use, when it ends (unix seconds) and what it grants.
 struct Access {
     token: String,
@@ -375,8 +361,6 @@ struct Worker {
     access: Option<Access>,
     /// A rotated refresh token the keychain refused to keep: used until the app ends, so the grant is not lost.
     unsaved_refresh: Option<String>,
-    /// When to renew (unix seconds).
-    renew_at: Option<u64>,
     last_refresh: Option<Instant>,
     last_prompt: Option<Instant>,
     /// The last sign-in the page asked for.
@@ -398,7 +382,6 @@ impl Worker {
             input: None,
             access: None,
             unsaved_refresh: None,
-            renew_at: None,
             last_refresh: None,
             last_prompt: None,
             last_user: None,
@@ -408,16 +391,11 @@ impl Worker {
         }
     }
 
+    /// Renewal on use (G-678 §6 #4): the worker renews only when the server asks, for a search or the glosse, never at
+    /// start-up nor on a timer while the lawyer is idle. The server holds the request a few seconds for the renewal.
     fn run(mut self, inbox: mpsc::Receiver<Event>) {
-        loop {
-            match inbox.recv_timeout(TICK) {
-                Ok(event) => self.handle(event),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-            if self.renew_at.is_some_and(|at| oauth::now_unix() >= at) {
-                self.refresh();
-            }
+        for event in inbox {
+            self.handle(event);
         }
     }
 
@@ -428,9 +406,8 @@ impl Worker {
                 if self.holds_valid_access() {
                     // Signed in before the server was there to hear it.
                     self.push_access();
-                } else if self.current_refresh().is_some() {
-                    self.refresh();
                 }
+                // A kept refresh token is not used now: the first search asks for it (renewal on use).
             }
             Event::Needed(reason) => self.needed(reason),
             Event::SignIn => {
@@ -454,14 +431,21 @@ impl Worker {
         }
         match reason {
             // The token the server lost or let lapse may be the one held, not yet delivered: send it again.
-            AccessReason::Missing | AccessReason::Expired if self.holds_valid_access() => return self.push_access(),
+            AccessReason::Missing | AccessReason::Expired | AccessReason::Quiet if self.holds_valid_access() => return self.push_access(),
             // The server was refused with a token that was just renewed: the account has a problem, not the token.
             AccessReason::Refused if self.last_refresh.is_some_and(|at| at.elapsed() < REFUSED_GAP) => return,
             _ => {}
         }
         if self.current_refresh().is_some() {
-            self.refresh();
-        } else if !self.signing_in.load(Ordering::SeqCst) && self.last_prompt.is_none_or(|at| at.elapsed() >= PROMPT_EVERY) {
+            return self.refresh();
+        }
+        // Nothing to renew with: the server's waiting request is answered at once, not after its wait.
+        self.send(&[SIGNED_OUT_LINE]);
+        // The glosse ask quietly: never a sign-in for them.
+        if reason == AccessReason::Quiet {
+            return;
+        }
+        if !self.signing_in.load(Ordering::SeqCst) && self.last_prompt.is_none_or(|at| at.elapsed() >= PROMPT_EVERY) {
             self.last_prompt = Some(Instant::now());
             self.spawn_sign_in(Start::Server);
         }
@@ -524,9 +508,8 @@ impl Worker {
         }
     }
 
-    /// The access token is in use: remembered, sent, and its renewal planned.
+    /// The access token is in use: remembered and sent. Its renewal waits for the server to ask.
     fn use_access(&mut self, token: String, expires_at: u64, scopes: Vec<String>) {
-        self.renew_at = Some(oauth::now_unix() + refresh_delay(expires_at, oauth::now_unix()));
         self.access = Some(Access { token, expires: expires_at, scopes });
         self.push_access();
     }
@@ -536,20 +519,18 @@ impl Worker {
         let deleted = self.core.delete_refresh();
         self.unsaved_refresh = None;
         self.access = None;
-        self.renew_at = None;
         self.send(&[SIGNED_OUT_LINE]);
         deleted
     }
 
     fn refresh(&mut self) {
         let Some(old) = self.current_refresh() else {
-            self.renew_at = None;
             return;
         };
         self.last_refresh = Some(Instant::now());
-        let retry = |worker: &mut Worker, why: &str| {
+        // Not tried again on a timer: the next search asks again (renewal on use).
+        let retry = |_: &mut Worker, why: &str| {
             eprintln!("[lexcraft] online: the access token was not renewed: {why}");
-            worker.renew_at = Some(oauth::now_unix() + RETRY_AFTER);
         };
         let endpoints = match self.core.endpoints() {
             Ok(endpoints) => endpoints,
@@ -690,8 +671,9 @@ impl Worker {
 }
 
 /// The sign-in up to its tokens: the confirmation (not for `Start::User`), discovery, this device's registration, the browser. The
-/// registration is dropped when the browser never came back or LexCraft refused, so the next try registers again;
-/// but not with `keep_client`, when a refresh token made under it is kept (dropping it would strand that grant).
+/// registration is made anew for a sign-in with no refresh token kept, and dropped when the browser never came back or
+/// LexCraft refused; but not with `keep_client`, when a refresh token made under it is kept (dropping it would strand
+/// that grant).
 ///
 /// `open_url` holds the authorize address from the moment the browser is asked to open it until the listener is closed.
 fn run_sign_in(
@@ -707,6 +689,11 @@ fn run_sign_in(
         return Err(FlowError::Cancelled);
     }
     let endpoints = core.endpoints().map_err(FlowError::Failed)?;
+    // Signed out, this device registers again: LexCraft online deletes a registration thirty days after its connection
+    // was revoked (its OAuth sweep, G-678), and one it no longer knows would fail this sign-in in the browser.
+    if !keep_client {
+        core.forget_client();
+    }
     let client_id = core.client_id(&endpoints).map_err(FlowError::Failed)?;
     let open = |url: &str| {
         *open_url.lock().unwrap_or_else(|p| p.into_inner()) = Some(url.to_owned());
@@ -759,15 +746,6 @@ mod tests {
         assert!(!is_https_prefix(Some("example.org")));
         // This build has no origin unless the environment gave one at build time.
         assert_eq!(build_origin().is_some(), option_env!("LEXCRAFT_ONLINE_ORIGIN").is_some_and(|o| Origin::parse(o).is_some()));
-    }
-
-    #[test]
-    fn a_renewal_comes_a_minute_before_the_end_and_never_in_a_hurry() {
-        assert_eq!(refresh_delay(1600, 1000), 540);
-        assert_eq!(refresh_delay(1100, 1000), 40);
-        assert_eq!(refresh_delay(1090, 1000), MIN_REFRESH_DELAY);
-        assert_eq!(refresh_delay(1000, 1000), MIN_REFRESH_DELAY);
-        assert_eq!(refresh_delay(500, 1000), MIN_REFRESH_DELAY);
     }
 
     #[test]
@@ -873,6 +851,8 @@ mod tests {
                 .to_string(),
             )];
             all.extend(routes);
+            // A new registration, for a sign-in made with no refresh token kept (a test's own route comes first).
+            all.push(("POST", "/oauth/register", 201, r#"{"client_id":"device-2"}"#.to_owned()));
             let stub = Stub::start(all);
             let origin = Origin::loopback(stub.port);
             let dir = std::env::temp_dir().join(format!("lexcraft-online-rig-{}", crate::key::random_urlsafe().unwrap()));
@@ -892,6 +872,12 @@ mod tests {
 
         fn attach(&mut self) {
             self.worker.handle(Event::Attach(ServerInput::new(self.sink.clone())));
+        }
+
+        /// The server is up and the lawyer's first search asks for a token (renewal on use).
+        fn search(&mut self) {
+            self.attach();
+            self.worker.handle(Event::Needed(AccessReason::Missing));
         }
 
         fn kept(&self) -> Option<String> {
@@ -918,9 +904,9 @@ mod tests {
     }
 
     #[test]
-    fn at_start_a_kept_refresh_token_gives_the_server_its_access_token_and_rotates() {
+    fn the_first_search_renews_with_the_kept_refresh_token_and_rotates() {
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW.refresh"))], Some("OLD.refresh"), true);
-        rig.attach();
+        rig.search();
         let requests = rig.requests();
         let token_call = requests.iter().find(|(line, _)| line.starts_with("POST /oauth/token")).unwrap();
         assert_eq!(form_value(&token_call.1, "grant_type").as_deref(), Some("refresh_token"));
@@ -937,9 +923,50 @@ mod tests {
         assert!(lines[1].ends_with(" scopes=sources:read") && lines[1].starts_with(lines[0]), "{sent:?}");
         let expires: u64 = lines[0].split(" expires=").nth(1).unwrap().parse().unwrap();
         assert!(expires > oauth::now_unix() + 590 && expires <= oauth::now_unix() + 600);
-        // The next renewal is planned a minute before the end.
-        let at = rig.worker.renew_at.unwrap();
-        assert!(at > oauth::now_unix() + 530 && at <= oauth::now_unix() + 540);
+    }
+
+    #[test]
+    fn start_up_with_a_kept_refresh_token_renews_nothing_until_a_search_asks() {
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
+        rig.attach();
+        assert!(rig.requests().is_empty(), "no renewal at start-up (G-678 §6 #4)");
+        assert_eq!(rig.sink.text(), "");
+        assert_eq!(rig.kept().as_deref(), Some("OLD"));
+        rig.worker.handle(Event::Needed(AccessReason::Expired));
+        assert_eq!(rig.requests().iter().filter(|(l, _)| l.starts_with("POST /oauth/token")).count(), 1);
+        assert_eq!(rig.kept().as_deref(), Some("NEW"));
+    }
+
+    #[test]
+    fn the_glosse_renew_quietly_and_never_open_a_sign_in() {
+        // With a refresh token kept: renewed, no dialog.
+        let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
+        rig.attach();
+        rig.worker.handle(Event::Needed(AccessReason::Quiet));
+        assert!(rig.sink.text().starts_with("access=ACC-1 expires="));
+        // Without one: the server is answered at once that nobody is signed in, and nobody is asked anything.
+        let mut rig = Rig::new(vec![], None, true);
+        rig.attach();
+        rig.worker.handle(Event::Needed(AccessReason::Quiet));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(rig.sink.text(), "access=\n");
+        assert_eq!(rig.ui.confirmed.load(Ordering::SeqCst), 0);
+        assert_eq!(rig.ui.opened.load(Ordering::SeqCst), 0);
+        assert!(rig.requests().is_empty());
+    }
+
+    #[test]
+    fn with_no_refresh_token_a_search_is_answered_at_once_and_the_sign_in_registers_the_device_again() {
+        let mut rig = Rig::with_browser(vec![], None, true, true);
+        rig.attach();
+        rig.worker.handle(Event::Needed(AccessReason::Missing));
+        // The server's waiting request is told at once.
+        assert_eq!(rig.sink.text(), "access=\n");
+        wait_until("the browser", || rig.ui.opened.load(Ordering::SeqCst) == 1);
+        // The old registration may be gone online (deleted thirty days after its connection): a new one is made.
+        assert!(rig.requests().iter().any(|(line, _)| line.starts_with("POST /oauth/register")));
+        assert_eq!(rig.worker.core.stored_client_id().as_deref(), Some("device-2"));
+        rig.worker.handle(Event::SignOut);
     }
 
     #[test]
@@ -954,26 +981,28 @@ mod tests {
     #[test]
     fn a_revoked_grant_is_forgotten_and_the_server_is_told() {
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 400, r#"{"error":"invalid_grant"}"#.into())], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         assert_eq!(rig.kept(), None, "deleted from the keychain");
         assert_eq!(rig.sink.text(), "access=\n");
-        assert!(rig.worker.access.is_none() && rig.worker.renew_at.is_none());
+        assert!(rig.worker.access.is_none());
     }
 
     #[test]
-    fn a_network_or_server_failure_keeps_the_grant_and_tries_again_later() {
+    fn a_network_or_server_failure_keeps_the_grant_and_the_next_search_tries_again() {
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 503, "{}".into())], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         assert_eq!(rig.kept().as_deref(), Some("OLD"));
         assert_eq!(rig.sink.text(), "");
-        let at = rig.worker.renew_at.unwrap();
-        assert!(at >= oauth::now_unix() + RETRY_AFTER - 2 && at <= oauth::now_unix() + RETRY_AFTER + 2);
+        let token_calls = |rig: &Rig| rig.requests().iter().filter(|(l, _)| l.starts_with("POST /oauth/token")).count();
+        assert_eq!(token_calls(&rig), 1, "nothing planned on a timer");
+        rig.worker.handle(Event::Needed(AccessReason::Missing));
+        assert_eq!(token_calls(&rig), 2);
     }
 
     #[test]
     fn an_access_token_the_server_lost_is_sent_again_not_renewed() {
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         let first = rig.sink.text();
         let calls = rig.requests().len();
         rig.worker.handle(Event::Needed(AccessReason::Missing));
@@ -985,7 +1014,7 @@ mod tests {
     #[test]
     fn a_refused_token_is_renewed_but_not_in_a_loop() {
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         let token_calls = |rig: &Rig| rig.requests().iter().filter(|(l, _)| l.starts_with("POST /oauth/token")).count();
         assert_eq!(token_calls(&rig), 1);
         // Refused right after a renewal: the account has a problem; renewing again would only rotate in a circle.
@@ -1043,7 +1072,7 @@ mod tests {
             Some("OLD"),
             true,
         );
-        rig.attach();
+        rig.search();
         rig.sink.0.lock().unwrap().clear();
         rig.worker.handle(Event::SignOut);
         let requests = rig.requests();
@@ -1051,9 +1080,9 @@ mod tests {
         assert_eq!(form_value(&revoke.1, "token").as_deref(), Some("NEW"), "the current refresh token, not the old one");
         assert_eq!(rig.kept(), None);
         assert_eq!(rig.sink.text(), "access=\n");
-        assert!(rig.worker.access.is_none() && rig.worker.renew_at.is_none());
+        assert!(rig.worker.access.is_none());
         wait_until("the message", || !rig.ui.said.lock().unwrap().is_empty());
-        // The client_id stays: this device does not register again for signing in once more.
+        // The client_id stays on disk; the next sign-in, with no refresh token, registers again.
         assert_eq!(rig.worker.core.stored_client_id().as_deref(), Some("device-1"));
     }
 
@@ -1099,9 +1128,9 @@ mod tests {
     }
 
     #[test]
-    fn signing_in_again_while_in_says_so_and_renewal_goes_on() {
+    fn signing_in_again_while_in_says_so_and_the_next_renewal_works() {
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         // The lawyer is in; the menu item says so instead of starting another sign-in.
         rig.worker.handle(Event::SignIn);
         wait_until("the message", || !rig.ui.said.lock().unwrap().is_empty());
@@ -1110,7 +1139,6 @@ mod tests {
         assert!(!rig.worker.signing_in.load(Ordering::SeqCst));
         // The registration is still there, so the next renewal works.
         rig.worker.access = None;
-        rig.worker.renew_at = None;
         rig.worker.handle(Event::Needed(AccessReason::Expired));
         assert_eq!(rig.kept().as_deref(), Some("NEW"));
     }
@@ -1129,7 +1157,7 @@ mod tests {
     #[test]
     fn an_unknown_registration_is_dropped_with_its_grant() {
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 401, r#"{"error":"invalid_client"}"#.into())], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         assert_eq!(rig.kept(), None);
         assert_eq!(rig.worker.core.stored_client_id(), None, "the next sign-in registers again at once");
         assert_eq!(rig.sink.text(), "access=\n");
@@ -1144,7 +1172,7 @@ mod tests {
         // The first keychain operation of the renewal is the write of the rotated token: make it fail, once.
         let credential = rig.worker.core.refresh_entry.as_any().downcast_ref::<keyring_core::mock::Cred>().unwrap();
         credential.set_error(KeyringError::NoStorageAccess("denied".into()));
-        rig.attach();
+        rig.search();
         assert_eq!(rig.worker.unsaved_refresh.as_deref(), Some("NEW"));
         assert_eq!(rig.kept(), None, "nothing reached the keychain");
         assert!(rig.sink.text().starts_with("access=ACC-1 expires="), "the session goes on");
@@ -1182,7 +1210,7 @@ mod tests {
     fn the_pages_button_signs_in_again_for_a_lawyer_who_is_in() {
         // «Ricollega LexCraft per leggerle qui»: a token that lacks a scope is not a reason to refuse.
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, token_reply("ACC-1", "NEW"))], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         assert!(rig.worker.holds_valid_access());
         rig.worker.handle(Event::Needed(AccessReason::User));
         wait_until("the browser", || rig.ui.opened.load(Ordering::SeqCst) == 1);
@@ -1312,7 +1340,7 @@ mod tests {
         };
         // A renewal's reply that names no scope: the scopes the sign-in was granted stay.
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, reply(""))], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         let first = rig.sink.text();
         assert!(first.ends_with(" scopes=sources:read\n"), "nothing held yet: the sources only: {first:?}");
         rig.sink.0.lock().unwrap().clear();
@@ -1324,7 +1352,7 @@ mod tests {
 
         // A renewal's reply that names its scopes: those are what the token grants now.
         let mut rig = Rig::new(vec![("POST", "/oauth/token", 200, reply(r#","scope":"sources:read""#))], Some("OLD"), true);
-        rig.attach();
+        rig.search();
         rig.worker.access.as_mut().unwrap().scopes = vec!["sources:read".into(), "community:read".into()];
         rig.sink.0.lock().unwrap().clear();
         rig.worker.last_refresh = None;
@@ -1405,7 +1433,7 @@ mod tests {
         let tokens = Tokens { access: "ACC-3".into(), refresh: Some("FRESH".into()), expires_at: oauth::now_unix() + 600, scopes: None };
         rig.worker.handle(Event::Granted(tokens, 0, None));
         assert_eq!(rig.sink.text(), "");
-        rig.attach();
+        rig.search();
         assert!(rig.sink.text().starts_with("access=ACC-3 expires="));
         assert!(rig.requests().is_empty(), "nothing renewed: the token is fresh");
     }

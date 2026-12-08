@@ -127,15 +127,19 @@ pub enum AccessReason {
     /// The lawyer pressed «Collega» in the page: sign in at once, without the native confirmation (the page has
     /// already shown the privacy sentence), whether or not a token is held (the page may ask for more scopes).
     User,
+    /// The glosse need a token (lexcraft-core's local contract, G-678): renew with the refresh token kept, and never open
+    /// a sign-in for them.
+    Quiet,
 }
 
-/// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused|user>`, or None for any other line.
+/// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused|user|quiet>`, or None for any other line.
 pub fn parse_access_needed(line: &str) -> Option<AccessReason> {
     match line.strip_suffix('\r').unwrap_or(line).strip_prefix("LEXCRAFT_ACCESS_NEEDED reason=")? {
         "missing" => Some(AccessReason::Missing),
         "expired" => Some(AccessReason::Expired),
         "refused" => Some(AccessReason::Refused),
         "user" => Some(AccessReason::User),
+        "quiet" => Some(AccessReason::Quiet),
         _ => None,
     }
 }
@@ -412,6 +416,7 @@ mod tests {
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=refused\r"), Some(AccessReason::Refused));
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=user"), Some(AccessReason::User));
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=user\r"), Some(AccessReason::User));
+        assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=quiet"), Some(AccessReason::Quiet));
         for line in [
             "LEXCRAFT_ACCESS_NEEDED",
             "LEXCRAFT_ACCESS_NEEDED reason=",
