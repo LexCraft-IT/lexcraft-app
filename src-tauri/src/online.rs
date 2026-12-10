@@ -57,66 +57,21 @@ const fn is_https_prefix(value: Option<&str>) -> bool {
 // This device's name
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// A name as the server lists it: no control characters, spaces collapsed, at most `max` characters; None if empty.
-fn clean(text: &str, max: usize) -> Option<String> {
-    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text: String = text.chars().take(max).collect();
-    let text = text.trim().to_owned();
-    (!text.is_empty()).then_some(text)
-}
-
-/// «LexCraft — <computer name> (<OS> <version>)», for the list of connected apps; parts that are unknown are left out.
-pub fn client_name(computer: Option<&str>, os: &str, version: Option<&str>) -> String {
-    let system = match version.and_then(|v| clean(v, 30)) {
-        Some(version) => format!("{os} {version}"),
-        None => os.to_owned(),
+/// This device's registration name, as «App collegate» and the consent page show it until the lawyer renames it there:
+/// «LexCraft — Mac», «LexCraft — Windows». Neutral on purpose (G-679, D5): no computer name, which is often a person's
+/// or a firm's, and no exact system version, which would single the device out.
+pub fn client_name(os: &str) -> String {
+    let system = match os {
+        "macos" => "Mac",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        _ => "computer",
     };
-    match computer.and_then(|c| clean(c, 60)) {
-        Some(name) => format!("LexCraft — {name} ({system})"),
-        None => format!("LexCraft — {system}"),
-    }
+    format!("LexCraft — {system}")
 }
 
-/// The version in the output of Windows' `ver` («Microsoft Windows [Version 10.0.22631.4460]», in the system's
-/// language): the last word inside the brackets.
-#[cfg(any(windows, test))]
-fn parse_ver(output: &str) -> Option<String> {
-    let inside = output.split_once('[')?.1.split_once(']')?.0;
-    let version = inside.split_whitespace().last()?;
-    (version.bytes().all(|b| b.is_ascii_digit() || b == b'.') && version.contains('.')).then(|| version.to_owned())
-}
-
-#[cfg(any(target_os = "macos", windows))]
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new(program);
-    command.args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let output = command.output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-/// This device's registration name. It never fails: what cannot be read is left out.
 fn device_client_name() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let computer = command_output("/usr/sbin/scutil", &["--get", "ComputerName"]);
-        let version = command_output("/usr/bin/sw_vers", &["-productVersion"]);
-        client_name(computer.as_deref(), "macOS", version.as_deref())
-    }
-    #[cfg(windows)]
-    {
-        let computer = std::env::var("COMPUTERNAME").ok();
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let version = command_output(&format!(r"{root}\System32\cmd.exe"), &["/C", "ver"]).and_then(|out| parse_ver(&out));
-        client_name(computer.as_deref(), "Windows", version.as_deref())
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    client_name(None, std::env::consts::OS, None)
+    client_name(std::env::consts::OS)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -719,23 +674,13 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn the_name_of_a_device_is_the_contracts_and_never_fails() {
-        assert_eq!(client_name(Some("MacBook di Anna"), "macOS", Some("27.2")), "LexCraft — MacBook di Anna (macOS 27.2)");
-        assert_eq!(client_name(Some("PC-STUDIO"), "Windows", Some("10.0.22631.4460")), "LexCraft — PC-STUDIO (Windows 10.0.22631.4460)");
-        assert_eq!(client_name(None, "macOS", Some("27.2")), "LexCraft — macOS 27.2");
-        assert_eq!(client_name(Some("  \n "), "Windows", None), "LexCraft — Windows");
-        assert_eq!(client_name(Some("Mac\u{7}\nmini  2"), "macOS", Some("27")), "LexCraft — Mac mini 2 (macOS 27)");
-        let long = client_name(Some(&"x".repeat(500)), "macOS", Some(&"9".repeat(500)));
-        assert!(long.chars().count() < 140, "{long}");
-    }
-
-    #[test]
-    fn windows_version_is_read_in_any_language() {
-        assert_eq!(parse_ver("\r\nMicrosoft Windows [Version 10.0.22631.4460]\r\n").as_deref(), Some("10.0.22631.4460"));
-        assert_eq!(parse_ver("Microsoft Windows [Versione 10.0.19045.5247]").as_deref(), Some("10.0.19045.5247"));
-        assert_eq!(parse_ver("Microsoft Windows"), None);
-        assert_eq!(parse_ver("[Version abc]"), None);
-        assert_eq!(parse_ver(""), None);
+    fn the_name_of_a_device_is_neutral_no_computer_name_no_version() {
+        assert_eq!(client_name("macos"), "LexCraft — Mac");
+        assert_eq!(client_name("windows"), "LexCraft — Windows");
+        assert_eq!(client_name("linux"), "LexCraft — Linux");
+        assert_eq!(client_name("freebsd"), "LexCraft — computer");
+        let name = device_client_name();
+        assert!(name.starts_with("LexCraft — ") && !name.chars().any(|c| c.is_ascii_digit()), "{name}");
     }
 
     #[test]
