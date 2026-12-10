@@ -16,6 +16,7 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
 | `scripts/build-resources.mjs` | the core's `build:local` and the web's build, into `src-tauri/resources/` |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
+| `docs/releases/` | the users' note of each version, in Italian: the owners put it on the GitHub release once the workflow has published it (`gh release edit vX.Y.Z --notes-file docs/releases/X.Y.Z.md`) |
 | `src-tauri/src/updater.rs`, `.github/workflows/release.yml`, `scripts/updater-manifest.mjs`, `scripts/verify-update.mjs` | automatic updates (G-673): `docs/plans/updater.md` |
 
 The server and the web are never written here: they come from lexcraft-core and lexcraft-web at a release tag.
