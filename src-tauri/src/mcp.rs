@@ -249,16 +249,17 @@ pub fn revoke_line(connection: &str) -> String {
 
 /// The consent's text (spec section 5, step 2). `read` says what the application may read, and nothing on changes.
 pub fn consent_text(client: Client, access: Access) -> String {
-    let (what, changes) = match access {
+    let (what, documents, changes) = match access {
         Access::Full => (
             "leggere e modificare",
+            "leggere i documenti",
             " Le eliminazioni e le modifiche alle regole dei termini te le chiederà una per una.",
         ),
-        Access::Read => ("leggere", ""),
+        Access::Read => ("leggere", "i documenti", ""),
     };
     format!(
         "Collegare {} al tuo Work?\n\nPotrà {what} pratiche, scadenze, soggetti, tempi e compensi e le impostazioni dello studio, \
-         come fai tu dall'app. Quello che legge viene inviato al servizio dell'app AI che usi (per Claude, Anthropic): \
+         e {documents} delle pratiche, come fai tu dall'app. Quello che legge viene inviato al servizio dell'app AI che usi (per Claude, Anthropic): \
          non passa per LexCraft.{changes} Puoi scollegarla quando vuoi da Impostazioni.",
         client.label()
     )
@@ -1129,11 +1130,12 @@ mod tests {
         assert_eq!(
             full,
             "Collegare Claude (app da scrivania) al tuo Work?\n\nPotrà leggere e modificare pratiche, scadenze, soggetti, tempi e compensi e le impostazioni dello studio, \
-             come fai tu dall'app. Quello che legge viene inviato al servizio dell'app AI che usi (per Claude, Anthropic): non passa per LexCraft. \
+             e leggere i documenti delle pratiche, come fai tu dall'app. Quello che legge viene inviato al servizio dell'app AI che usi (per Claude, Anthropic): non passa per LexCraft. \
              Le eliminazioni e le modifiche alle regole dei termini te le chiederà una per una. Puoi scollegarla quando vuoi da Impostazioni."
         );
         let read = consent_text(Client::Other, Access::Read);
         assert!(read.starts_with("Collegare un'altra app AI al tuo Work?\n\nPotrà leggere pratiche, scadenze"));
+        assert!(read.contains("e i documenti delle pratiche, come fai tu dall'app."));
         assert!(!read.contains("modificare") && !read.contains("eliminazioni"));
         assert!(read.contains("Anthropic") && read.ends_with("Puoi scollegarla quando vuoi da Impostazioni."));
         assert!(consent_text(Client::ClaudeCode, Access::Full).starts_with("Collegare Claude Code al tuo Work?"));
