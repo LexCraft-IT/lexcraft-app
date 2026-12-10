@@ -11,6 +11,7 @@
 //! flow is tested against a fake; the real one is `TauriHost`.
 
 use crate::key;
+use crate::mcp_file::{self, FileNotice, FileRequest, Reason};
 use crate::sidecar::ServerInput;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -59,7 +60,7 @@ pub enum Client {
 }
 
 impl Client {
-    fn parse(text: &str) -> Option<Client> {
+    pub(crate) fn parse(text: &str) -> Option<Client> {
         match text {
             "claude-desktop" => Some(Client::ClaudeDesktop),
             "claude-code" => Some(Client::ClaudeCode),
@@ -122,10 +123,14 @@ pub enum Event {
     Refused { request: String },
     /// `LEXCRAFT_MCP_REVOKED connection=<uuid> client=<client>`
     Revoked { connection: String, client: Client },
+    /// `LEXCRAFT_MCP_FILE …`: a file to ask the lawyer about (`mcp_file`).
+    File(FileRequest),
+    /// `LEXCRAFT_MCP_FILE_REFUSED …`: nothing to ask, and why.
+    FileRefused(FileNotice),
 }
 
 /// The values of `key=value key=value…`, exactly these keys in this order, single spaces, nothing after.
-fn fields<'a, const N: usize>(rest: &'a str, keys: [&str; N]) -> Option<[&'a str; N]> {
+pub(crate) fn fields<'a, const N: usize>(rest: &'a str, keys: [&str; N]) -> Option<[&'a str; N]> {
     let mut out = [""; N];
     let mut parts = rest.split(' ');
     for (slot, key) in out.iter_mut().zip(keys) {
@@ -135,7 +140,7 @@ fn fields<'a, const N: usize>(rest: &'a str, keys: [&str; N]) -> Option<[&'a str
 }
 
 /// A request id as the server makes it: 16 random bytes, base64url without padding.
-fn is_request(text: &str) -> bool {
+pub(crate) fn is_request(text: &str) -> bool {
     text.len() == 22 && text.bytes().all(is_url_char)
 }
 
@@ -153,7 +158,7 @@ fn is_uuid(text: &str) -> bool {
 const MAX_ADDRESS: usize = 512;
 
 /// Base64url without padding, strictly: its alphabet only, no length a whole number of bytes cannot make, no stray bits.
-fn decode_base64url(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64url(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() || text.len() % 4 == 1 || !text.bytes().all(is_url_char) {
         return None;
     }
@@ -219,7 +224,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
         let [connection, client] = fields(rest, ["connection", "client"])?;
         return Some(Event::Revoked { connection: is_uuid(connection).then(|| connection.to_owned())?, client: Client::parse(client)? });
     }
-    None
+    mcp_file::parse_file(line).map(Event::File).or_else(|| mcp_file::parse_notice(line).map(Event::FileRefused))
 }
 
 /// The token: 32 random bytes, base64url without padding (43 characters).
@@ -253,7 +258,7 @@ pub fn consent_text(client: Client, access: Access) -> String {
         Access::Full => (
             "leggere e modificare",
             "leggere i documenti",
-            " Le eliminazioni e le modifiche alle regole dei termini te le chiederà una per una.",
+            " Le eliminazioni e le modifiche alle regole dei termini te le chiederà una per una; per importare un file dal computer te lo chiederà ogni volta LexCraft, in una finestra come questa.",
         ),
         Access::Read => ("leggere", "i documenti", ""),
     };
@@ -541,6 +546,11 @@ fn run_program(program: &Path, args: &[String], timeout: Duration) -> bool {
 pub trait Host: Send + Sync + 'static {
     /// The consent dialog (`CONSENT_BUTTONS`); true only when the lawyer pressed «Collega». Blocks.
     fn ask(&self, title: &str, text: &str) -> bool;
+    /// The question about a file (`FILE_BUTTONS`), with the app brought forward: the lawyer is in another application.
+    /// True only when he pressed «Importa». Blocks.
+    fn ask_file(&self, title: &str, text: &str) -> bool;
+    /// Brings the app forward, for a notice about what another application asked.
+    fn come_forward(&self);
     /// A native dialog with one button. Blocks.
     fn tell(&self, title: &str, text: &str);
     /// Shows a file in the system's file manager.
@@ -564,6 +574,9 @@ impl TauriHost {
 }
 
 const DIALOG_TITLE: &str = "LexCraft";
+/// Less than it takes to read whose file it is.
+const HASTY: Duration = if cfg!(test) { Duration::from_millis(40) } else { Duration::from_millis(1000) };
+const FILE_TITLE: &str = "LexCraft: un'app AI chiede un file";
 
 /// The consent's three buttons, in the order the dialog shows them. The first is the one Return presses (the dialog
 /// plugin cannot name another default), so it is the refusal; the second is the only way to accept; the third is what
@@ -571,24 +584,49 @@ const DIALOG_TITLE: &str = "LexCraft";
 /// into its second label: with «Annulla» first and «Collega» second, closing the dialog would have accepted.
 pub const CONSENT_BUTTONS: [&str; 3] = ["Non collegare", "Collega", "Annulla"];
 
-/// Whether a dialog's answer is a yes: only the click on «Collega». Anything else, a dismissed dialog included, is not.
-pub fn accepted(result: &tauri_plugin_dialog::MessageDialogResult) -> bool {
-    matches!(result, tauri_plugin_dialog::MessageDialogResult::Custom(label) if label == CONSENT_BUTTONS[1])
+/// The question about a file, for the same reasons: the lawyer may be typing when it comes, and Return must refuse.
+pub const FILE_BUTTONS: [&str; 3] = ["Non importare", "Importa", "Annulla"];
+
+/// Whether a dialog's answer is a yes: only the click on its second button. Anything else, a dismissed dialog included,
+/// is not.
+pub fn accepted(result: &tauri_plugin_dialog::MessageDialogResult, buttons: &[&str; 3]) -> bool {
+    matches!(result, tauri_plugin_dialog::MessageDialogResult::Custom(label) if label == buttons[1])
 }
 
-impl Host for TauriHost {
-    fn ask(&self, title: &str, text: &str) -> bool {
+impl TauriHost {
+    fn question(&self, title: &str, text: &str, buttons: &[&str; 3]) -> bool {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-        let [default, accept, dismiss] = CONSENT_BUTTONS;
-        let result = self
+        let [default, accept, dismiss] = *buttons;
+        let mut dialog = self
             .handle
             .dialog()
             .message(text)
             .title(title)
             .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::YesNoCancelCustom(default.into(), accept.into(), dismiss.into()))
-            .blocking_show_with_result();
-        accepted(&result)
+            .buttons(MessageDialogButtons::YesNoCancelCustom(default.into(), accept.into(), dismiss.into()));
+        // On the window: on macOS this is an NSAlert, where Return is the first button and Escape never the second.
+        // Without a parent the plugin opens a system notification instead, whose Escape is not documented.
+        if let Some(window) = tauri::Manager::get_webview_window(&self.handle, "main") {
+            dialog = dialog.parent(&window);
+        }
+        let result = dialog.blocking_show_with_result();
+        accepted(&result, buttons)
+    }
+}
+
+impl Host for TauriHost {
+    fn ask(&self, title: &str, text: &str) -> bool {
+        self.come_forward();
+        self.question(title, text, &CONSENT_BUTTONS)
+    }
+
+    fn ask_file(&self, title: &str, text: &str) -> bool {
+        self.come_forward();
+        self.question(title, text, &FILE_BUTTONS)
+    }
+
+    fn come_forward(&self) {
+        crate::show_window(&self.handle);
     }
 
     fn tell(&self, title: &str, text: &str) {
@@ -681,13 +719,15 @@ pub struct Mcp<H: Host> {
     /// The app's data folder, where the text to copy is kept when the shell cannot write the configuration.
     data: PathBuf,
     input: OnceLock<ServerInput>,
-    /// One consent dialog at a time.
+    /// One question at a time, a consent or a file.
     dialog_open: AtomicBool,
     pending: Mutex<HashMap<String, Pending>>,
     own_revokes: Mutex<Vec<String>>,
     /// Configuration files and Claude Code's command, one writer at a time.
     writing: Mutex<()>,
     worker: OnceLock<Sender<Event>>,
+    /// A yes to a file sooner than this is not one (`HASTY`; the tests shorten it).
+    hasty: Duration,
 }
 
 /// Opens `dialog_open` again when the consent ends, however it ends.
@@ -714,6 +754,7 @@ impl<H: Host> Mcp<H> {
             own_revokes: Mutex::default(),
             writing: Mutex::new(()),
             worker: OnceLock::new(),
+            hasty: HASTY,
         };
         // The text to copy is for one use: the next launch deletes what an earlier one left.
         for client in [Client::ClaudeDesktop, Client::ClaudeCode, Client::Other] {
@@ -739,11 +780,11 @@ impl<H: Host> Mcp<H> {
         let _ = self.input.set(input);
     }
 
-    /// One event of the server's stdout. Never blocks: the consent has a thread of its own, the rest the worker.
+    /// One event of the server's stdout. Never blocks: a question to the lawyer has a thread of its own, the rest the worker.
     pub fn dispatch(self: &Arc<Self>, event: Event) {
-        let consent = matches!(event, Event::Connect { .. });
+        let question = matches!(event, Event::Connect { .. } | Event::File(_) | Event::FileRefused(_));
         match self.worker.get() {
-            Some(worker) if !consent => {
+            Some(worker) if !question => {
                 let _ = worker.send(event);
             }
             _ => {
@@ -762,7 +803,52 @@ impl<H: Host> Mcp<H> {
             Event::Granted { request, connection, address } => self.granted(&request, &connection, &address),
             Event::Refused { request } => self.refused(&request),
             Event::Revoked { connection, client } => self.revoked(&connection, client),
+            Event::File(asked) => self.file(&asked),
+            Event::FileRefused(notice) => self.file_refused(&notice),
         }
+    }
+
+    /// A file an AI application asked for (`mcp_file`): the lawyer's answer, and only his, goes to the server. While
+    /// another question is open the answer is no: he is asked one thing at a time.
+    fn file(&self, asked: &FileRequest) {
+        if self.dialog_open.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            note("a file asked while a dialog is open: refused");
+            self.send(&mcp_file::answer_line(&asked.request, false));
+            return;
+        }
+        let _open = DialogGuard(&self.dialog_open);
+        let yes = if mcp_file::is_hidden(Path::new(&asked.path)) {
+            self.host.come_forward();
+            self.host.tell(FILE_TITLE, &mcp_file::notice_text(asked.client, &asked.practice, Reason::Blocked));
+            false
+        } else {
+            let question = mcp_file::question(asked);
+            loop {
+                let shown = Instant::now();
+                let yes = self.host.ask_file(FILE_TITLE, &question);
+                // A yes this quick read nothing: the second click of a double one, meant for the dialog before. Asked again.
+                if !yes || shown.elapsed() >= self.hasty {
+                    break yes;
+                }
+            }
+        };
+        self.send(&mcp_file::answer_line(&asked.request, yes));
+    }
+
+    /// Nothing to ask: the lawyer is told why, and the server, when it waits, hears a no once he has read it.
+    fn file_refused(&self, notice: &FileNotice) {
+        let text = mcp_file::notice_text(notice.client, &notice.practice, notice.reason);
+        if !notice.reason.awaits() {
+            self.host.come_forward();
+            self.host.tell(FILE_TITLE, &text);
+            return;
+        }
+        if self.dialog_open.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            let _open = DialogGuard(&self.dialog_open);
+            self.host.come_forward();
+            self.host.tell(FILE_TITLE, &text);
+        }
+        self.send(&mcp_file::answer_line(&notice.request, false));
     }
 
     fn send(&self, line: &str) -> bool {
@@ -1131,7 +1217,7 @@ mod tests {
             full,
             "Collegare Claude (app da scrivania) al tuo Work?\n\nPotrà leggere e modificare pratiche, scadenze, soggetti, tempi e compensi e le impostazioni dello studio, \
              e leggere i documenti delle pratiche, come fai tu dall'app. Quello che legge viene inviato al servizio dell'app AI che usi (per Claude, Anthropic): non passa per LexCraft. \
-             Le eliminazioni e le modifiche alle regole dei termini te le chiederà una per una. Puoi scollegarla quando vuoi da Impostazioni."
+             Le eliminazioni e le modifiche alle regole dei termini te le chiederà una per una; per importare un file dal computer te lo chiederà ogni volta LexCraft, in una finestra come questa. Puoi scollegarla quando vuoi da Impostazioni."
         );
         let read = consent_text(Client::Other, Access::Read);
         assert!(read.starts_with("Collegare un'altra app AI al tuo Work?\n\nPotrà leggere pratiche, scadenze"));
@@ -1491,6 +1577,7 @@ mod tests {
         claude: Mutex<Option<PathBuf>>,
         runs: Mutex<Vec<Vec<String>>>,
         run_ok: AtomicBool,
+        hasty: AtomicBool,
     }
 
     #[derive(Clone)]
@@ -1505,6 +1592,19 @@ mod tests {
             }
             self.0.answers.lock().unwrap().pop_front().unwrap_or(true)
         }
+        fn ask_file(&self, _title: &str, text: &str) -> bool {
+            assert!(text.starts_with("Richiesta da "));
+            self.0.asked.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = self.0.gate.lock().unwrap().take() {
+                let _ = gate.recv_timeout(Duration::from_secs(10));
+            }
+            // A yes takes the time of reading, but for the first when the test makes it hasty.
+            if !self.0.hasty.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            self.0.answers.lock().unwrap().pop_front().expect("an answer")
+        }
+        fn come_forward(&self) {}
         fn tell(&self, _title: &str, text: &str) {
             self.0.told.lock().unwrap().push(text.to_owned());
         }
@@ -1791,12 +1891,91 @@ mod tests {
         use tauri_plugin_dialog::MessageDialogResult as R;
         // Return presses the first button, Escape and the close button answer the third: neither accepts.
         assert_eq!(CONSENT_BUTTONS, ["Non collegare", "Collega", "Annulla"]);
-        assert!(!accepted(&R::Custom(CONSENT_BUTTONS[0].into())));
-        assert!(accepted(&R::Custom(CONSENT_BUTTONS[1].into())));
-        assert!(!accepted(&R::Custom(CONSENT_BUTTONS[2].into())));
+        assert!(!accepted(&R::Custom(CONSENT_BUTTONS[0].into()), &CONSENT_BUTTONS));
+        assert!(accepted(&R::Custom(CONSENT_BUTTONS[1].into()), &CONSENT_BUTTONS));
+        assert!(!accepted(&R::Custom(CONSENT_BUTTONS[2].into()), &CONSENT_BUTTONS));
         for other in [R::Cancel, R::Ok, R::Yes, R::No, R::Custom(String::new()), R::Custom("collega".into()), R::Custom("Collega ".into())] {
-            assert!(!accepted(&other), "{other:?}");
+            assert!(!accepted(&other, &CONSENT_BUTTONS), "{other:?}");
         }
+        assert_eq!(FILE_BUTTONS, ["Non importare", "Importa", "Annulla"]);
+        for (button, yes) in FILE_BUTTONS.into_iter().zip([false, true, false]) {
+            assert_eq!(accepted(&R::Custom(button.into()), &FILE_BUTTONS), yes, "{button}");
+        }
+        assert!(!accepted(&R::Custom("Collega".into()), &FILE_BUTTONS) && !accepted(&R::Cancel, &FILE_BUTTONS));
+    }
+
+    /// A file that is there and not hidden, as the server names it.
+    fn asked(name: &str) -> (PathBuf, Event) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("file-test-{}", key::launch_secret().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        fs::write(&file, "atto").unwrap();
+        let event = parse_line(&mcp_file::tests::line("import", "Tizio c. Caio", "", file.to_str().unwrap())).expect("a file event");
+        (dir, event)
+    }
+
+    #[test]
+    fn a_file_goes_in_only_by_the_lawyers_click() {
+        let rig = rig();
+        for yes in [true, false] {
+            let (dir, event) = asked("atto.pdf");
+            rig.world.answers.lock().unwrap().push_back(yes);
+            rig.mcp.process(event);
+            assert_eq!(rig.sink.lines().last().unwrap(), &mcp_file::answer_line(REQUEST, yes));
+            let _ = fs::remove_dir_all(dir);
+        }
+        // Gone meanwhile: a notice, no question, and the same no.
+        let (dir, event) = asked("atto.pdf");
+        fs::remove_dir_all(dir).unwrap();
+        rig.mcp.process(event);
+        assert_eq!(rig.sink.lines().last().unwrap(), &mcp_file::answer_line(REQUEST, false));
+        assert_eq!((rig.world.asked.load(Ordering::SeqCst), rig.told().len()), (2, 1));
+    }
+
+    #[test]
+    fn the_second_click_of_a_double_one_is_no_yes() {
+        let rig = rig();
+        let (dir, event) = asked("atto.pdf");
+        rig.world.hasty.store(true, Ordering::SeqCst);
+        rig.world.answers.lock().unwrap().extend([true, false]);
+        rig.mcp.process(event);
+        assert_eq!(rig.world.asked.load(Ordering::SeqCst), 2, "asked again");
+        assert_eq!(rig.sink.lines(), [mcp_file::answer_line(REQUEST, false)]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_asked_while_a_dialog_is_open_is_refused_without_a_second_one() {
+        let rig = rig();
+        let (open, gate) = mpsc::channel();
+        *rig.world.gate.lock().unwrap() = Some(gate);
+        let (dir, event) = asked("atto.pdf");
+        rig.world.answers.lock().unwrap().push_back(true);
+        let first = Arc::clone(&rig.mcp);
+        let first = std::thread::spawn(move || first.process(event));
+        while rig.world.asked.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (other, event) = asked("altro.pdf");
+        rig.mcp.process(event);
+        rig.mcp.process(parse_line(&format!("LEXCRAFT_MCP_FILE_REFUSED request={OTHER_REQUEST} client=other practice=P-001 reason=missing")).unwrap());
+        assert_eq!(rig.sink.lines(), [mcp_file::answer_line(REQUEST, false), mcp_file::answer_line(OTHER_REQUEST, false)]);
+        assert!(rig.told().is_empty());
+        open.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(rig.sink.lines().last().unwrap(), &mcp_file::answer_line(REQUEST, true));
+        let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(other));
+    }
+
+    #[test]
+    fn a_notice_answers_no_only_when_the_server_waits_for_one() {
+        let rig = rig();
+        for (reason, answers) in [("missing", 1), ("blocked", 2), ("empty", 3), ("too_large", 4), ("failed", 4), ("expired", 4)] {
+            rig.mcp.process(parse_line(&format!("LEXCRAFT_MCP_FILE_REFUSED request={REQUEST} client=other practice=P-001 reason={reason}")).unwrap());
+            assert_eq!(rig.sink.lines().len(), answers, "{reason}");
+        }
+        assert!(rig.sink.lines().iter().all(|line| line == &mcp_file::answer_line(REQUEST, false)));
+        assert_eq!(rig.told().len(), 6);
     }
 
     #[cfg(unix)]

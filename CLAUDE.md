@@ -82,6 +82,15 @@ npx tauri dev                                          # the window, on this com
   `2026-12-08-desktop-local-mcp-design`, sections 5 and 7, and lexcraft-mcp's local entry, which reads the token from
   the file (it refuses one that is not a regular file of the user's, with group or other permissions). The MCP process
   itself (`resources/mcp/lexcraft-mcp-local.mjs`) comes from lexcraft-mcp; without it in the build the shell denies the request.
+- **A file an AI application asks for (G-726)** goes into a practice only by the lawyer's click in the shell's own dialog
+  (`src-tauri/src/mcp_file.rs`, `mcp::Mcp::file`): the server has found the file and judged its place, the dialog shows
+  the whole real path, the name, the size and the practice, and Return or Escape refuse (`FILE_BUTTONS`). The dialog has the
+  window as its parent, so on macOS it is an `NSAlert`, whose keys are known; a yes in its first second (`HASTY`) is the
+  second click of a double one, and is asked again. The shell opens
+  no file; it refuses one the system marks as hidden, which the server cannot see. When there is nothing to ask the lawyer
+  gets a notice, and the server hears «no» only once he has closed it: the application must not tell a missing file from a
+  refusal, by words or by time. A path, a file's or a practice's name is never logged. The contract is lexcraft-core's
+  spec `2026-12-08-desktop-local-mcp-design`, section 6.1.
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
 - **No client data, no signing material** in the repository. Signing arrives with M5 (G-655).

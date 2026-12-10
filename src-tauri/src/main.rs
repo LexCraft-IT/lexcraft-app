@@ -5,6 +5,7 @@
 mod folders;
 mod key;
 mod mcp;
+mod mcp_file;
 mod notify;
 mod oauth;
 mod online;
@@ -130,7 +131,7 @@ pub(crate) fn stop_server(handle: &AppHandle) {
     }
 }
 
-fn show_window(handle: &AppHandle) {
+pub(crate) fn show_window(handle: &AppHandle) {
     if let Some(window) = handle.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
