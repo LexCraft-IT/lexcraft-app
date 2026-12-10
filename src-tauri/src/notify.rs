@@ -40,7 +40,7 @@ pub fn parse_notify(line: &str) -> Option<Notice> {
 }
 
 /// Standard base64 with padding, strictly: a length that is a multiple of 4, padding only at the end.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
     if bytes.len() % 4 != 0 {
         return None;
