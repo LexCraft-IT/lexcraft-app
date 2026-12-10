@@ -60,6 +60,10 @@ npx tauri dev                                          # the window, on this com
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
+- **Files the lawyer chooses (Excel)**: the page never names a path. The server writes `LEXCRAFT_PICK id=… mode=<save|open>
+  name=… ext=xlsx` (lexcraft-core's `src/work/excel/pick.ts`), the shell opens the system's dialog and answers on its stdin
+  with `pick id=… path=<base64>` or `pick id=… cancel` (`src-tauri/src/pick.rs`). One dialog at a time; a path is never
+  logged.
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
 - **No client data, no signing material** in the repository. Signing arrives with M5 (G-655).
