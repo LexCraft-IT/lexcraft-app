@@ -127,15 +127,19 @@ pub enum AccessReason {
     /// The lawyer pressed «Collega» in the page: sign in at once, without the native confirmation (the page has
     /// already shown the privacy sentence), whether or not a token is held (the page may ask for more scopes).
     User,
+    /// The glosse need a token (lexcraft-core's local contract, G-678): renew with the refresh token kept, and never open
+    /// a sign-in for them.
+    Quiet,
 }
 
-/// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused|user>`, or None for any other line.
+/// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused|user|quiet>`, or None for any other line.
 pub fn parse_access_needed(line: &str) -> Option<AccessReason> {
     match line.strip_suffix('\r').unwrap_or(line).strip_prefix("LEXCRAFT_ACCESS_NEEDED reason=")? {
         "missing" => Some(AccessReason::Missing),
         "expired" => Some(AccessReason::Expired),
         "refused" => Some(AccessReason::Refused),
         "user" => Some(AccessReason::User),
+        "quiet" => Some(AccessReason::Quiet),
         _ => None,
     }
 }
@@ -223,15 +227,16 @@ fn server_command(paths: &Paths) -> Command {
 }
 
 /// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`, its asks for
-/// an access token (`LEXCRAFT_ACCESS_NEEDED`) to `on_needed`, and its lines about the AI applications'
-/// connections (`LEXCRAFT_MCP_*`, read strictly by `mcp::parse_line`) to `on_mcp`; all run on the thread that reads its
-/// stdout, so they must not block.
+/// an access token (`LEXCRAFT_ACCESS_NEEDED`) to `on_needed`, its asks for a file (`LEXCRAFT_PICK`) to `on_pick`, and
+/// its lines about the AI applications' connections (`LEXCRAFT_MCP_*`, read strictly by `mcp::parse_line`) to `on_mcp`;
+/// all run on the thread that reads its stdout, so they must not block.
 pub fn start(
     paths: &Paths,
     key: &str,
     launch: &str,
     on_notice: impl Fn(crate::notify::Notice) + Send + 'static,
     on_needed: impl Fn(AccessReason) + Send + 'static,
+    on_pick: impl Fn(crate::pick::Request) + Send + 'static,
     on_mcp: impl Fn(crate::mcp::Event) + Send + 'static,
 ) -> Result<Server, StartError> {
     std::fs::create_dir_all(&paths.data)?;
@@ -277,6 +282,8 @@ pub fn start(
                 on_notice(notice);
             } else if let Some(reason) = parse_access_needed(&line) {
                 on_needed(reason);
+            } else if let Some(request) = crate::pick::parse_pick(&line) {
+                on_pick(request);
             } else if let Some(event) = crate::mcp::parse_line(&line) {
                 on_mcp(event);
             }
@@ -416,6 +423,7 @@ mod tests {
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=refused\r"), Some(AccessReason::Refused));
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=user"), Some(AccessReason::User));
         assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=user\r"), Some(AccessReason::User));
+        assert_eq!(parse_access_needed("LEXCRAFT_ACCESS_NEEDED reason=quiet"), Some(AccessReason::Quiet));
         for line in [
             "LEXCRAFT_ACCESS_NEEDED",
             "LEXCRAFT_ACCESS_NEEDED reason=",
@@ -556,10 +564,10 @@ mod tests {
         };
         let key = crate::key::new_key().unwrap();
 
-        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| ()).expect("READY");
+        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| ()).expect("READY");
         assert!(first.port >= PREFERRED_PORT);
         // A second process on the same folder is refused, with the server's own words.
-        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| ()) {
+        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| ()) {
             Err(StartError::Exited { stderr, .. }) => assert!(stderr.contains("another LexCraft process"), "{stderr}"),
             Err(other) => panic!("unexpected: {other:?}"),
             Ok(_) => panic!("a second server started on the same folder"),
@@ -569,7 +577,7 @@ mod tests {
         assert_eq!(first.stop(), Some(0));
         assert!(t0.elapsed() < STOP_GRACE);
         // The folder opens again, with the same key.
-        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| ()).expect("READY again");
+        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| ()).expect("READY again");
         drop(again);
         let _ = std::fs::remove_dir_all(&work);
     }

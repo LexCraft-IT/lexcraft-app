@@ -9,6 +9,7 @@ mod mcp_file;
 mod notify;
 mod oauth;
 mod online;
+mod pick;
 mod sidecar;
 mod updater;
 mod window;
@@ -298,6 +299,26 @@ fn choose_folder(handle: &AppHandle, first_start: bool) -> Option<PathBuf> {
     Some(folder)
 }
 
+/// The system's dialog for the Excel export («Save as») or import («Open»), on the window that asked; `.xlsx` only. It
+/// blocks: off the main thread (`pick::Picker`). None when the lawyer closes it.
+fn choose_workbook(handle: &AppHandle, request: &pick::Request) -> Option<PathBuf> {
+    let mut dialog = handle.dialog().file().add_filter("File Excel", &["xlsx"]);
+    if let Ok(documents) = handle.path().document_dir() {
+        dialog = dialog.set_directory(documents);
+    }
+    if let Some(window) = handle.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    let chosen = match request.mode {
+        pick::Mode::Save => dialog.set_title("Salva il file Excel").set_file_name(&request.name).blocking_save_file(),
+        pick::Mode::Open => dialog.set_title("Scegli il file Excel da importare").blocking_pick_file(),
+    };
+    match chosen? {
+        FilePath::Path(path) => Some(path),
+        FilePath::Url(url) => url.to_file_path().ok(),
+    }
+}
+
 /// Allowed in the window, opened in the system browser, or refused (src/window.rs).
 fn route(handle: &AppHandle, url: &Url, port: Option<u16>) -> bool {
     let decision = window::decide(url, port);
@@ -375,7 +396,11 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     };
     let routing = Arc::clone(&mcp);
     let on_mcp = move |event: mcp::Event| routing.dispatch(event);
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_mcp) {
+    let dialogs = handle.clone();
+    let picker = pick::Picker::new(move |request| choose_workbook(&dialogs, request));
+    let asked = Arc::clone(&picker);
+    let on_pick = move |request: pick::Request| asked.dispatch(request);
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
@@ -387,6 +412,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         online.attach(server.input());
     }
     mcp.attach(server.input());
+    picker.attach(server.input());
     let window = handle.get_webview_window("main").ok_or_else(|| fail("no main window".into()))?;
     for (name, value) in window::exchange(server.port, &launch).map_err(fail)? {
         window.set_cookie(window::window_cookie(name, value)).map_err(|e| fail(e.to_string()))?;
