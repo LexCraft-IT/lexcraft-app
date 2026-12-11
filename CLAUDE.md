@@ -9,22 +9,25 @@ The people who develop here are lawyers first: say plainly when a change carries
 | Path | What |
 |---|---|
 | `src-tauri/` | the Rust shell (Tauri, pinned exactly in `Cargo.toml` and `Cargo.lock`); `oauth.rs` and `online.rs` are the sign-in to LexCraft online |
+| `src-tauri/src/mcp.rs` | the AI applications' connection to Work (T145): the native consent and the writing of the application's configuration; see the rule below |
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
-| `core/`, `web/` | submodules: lexcraft-core and lexcraft-web, shallow, at a release tag (core v1.78.0, web v1.78.0); `scripts/check-pins.mjs` |
+| `core/`, `mcp/`, `web/` | submodules: lexcraft-core, lexcraft-mcp and lexcraft-web, shallow, at a release tag (core v1.79.0, web v1.79.0, mcp v1.72.0); `scripts/check-pins.mjs` |
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
-| `scripts/build-resources.mjs` | the core's `build:local` and the web's build, into `src-tauri/resources/` |
+| `scripts/build-resources.mjs` | the core's and lexcraft-mcp's `build:local` and the web's build, into `src-tauri/resources/` |
+| `scripts/mcp-flow.mjs` | the AI applications' connection end to end (T145), on the built resources: the script plays the shell and the AI application |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
 | `docs/releases/` | the users' note of each version, in Italian: the owners put it on the GitHub release once the workflow has published it (`gh release edit vX.Y.Z --notes-file docs/releases/X.Y.Z.md`) |
 | `src-tauri/src/updater.rs`, `.github/workflows/release.yml`, `scripts/updater-manifest.mjs`, `scripts/verify-update.mjs` | automatic updates (G-673): `docs/plans/updater.md` |
 
-The server and the web are never written here: they come from lexcraft-core and lexcraft-web at a release tag.
+The server, the web and the MCP process are never written here: they come from lexcraft-core, lexcraft-web and
+lexcraft-mcp at a release tag.
 
 ## Commands
 
 ```bash
-git submodule update --init                            # core/ and web/ at their pins (not recursive)
+git submodule update --init                            # core/, mcp/ and web/ at their pins (not recursive)
 npm ci && npm test                                     # the configuration's invariants
 node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/build-resources.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -61,6 +64,36 @@ npx tauri dev                                          # the window, on this com
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
+- **The AI applications' connection to Work (T145)** is the shell's, never the page's: the local server writes
+  `LEXCRAFT_MCP_CONNECT request=<id> client=<claude-desktop|claude-code|other> access=<full|read>` when the lawyer asks
+  in the page, and the shell asks him in a native dialog (the three application names are fixed Italian labels, never
+  text from the line; one dialog at a time, a second request is denied). The dialog's buttons are «Non collegare»
+  (first: what Return presses), «Collega» (the only yes) and «Annulla» (what Escape answers): the dialog plugin cannot
+  name a default button, and it turns a dismissed two-button dialog into its second label, so `mcp::accepted` takes
+  only a click on «Collega». On «Collega» the shell makes the token (32 random bytes, base64url) and gives the server
+  only its SHA-256 (`mcp-grant=…`); the token stays in memory until `LEXCRAFT_MCP_GRANTED` (or `…_REFUSED`, which
+  writes nothing). On GRANTED the token goes to `<data>/mcp/token-<client>` (0600, atomic; the folder 0700, narrowed
+  if it already existed) and **nowhere else**: every configuration, command line and text to copy names the file
+  (`LEXCRAFT_MCP_TOKEN_FILE`), never the token. Then `mcpServers.lexcraft` goes into Claude desktop's configuration (a
+  copy `.lexcraft-backup` beside it, an atomic write, 0600, a symbolic link never followed, a file that does not parse
+  never touched), or `claude mcp add --scope user lexcraft …` runs (arguments as a list, never through a shell; only
+  a `claude` that the user or root owns, in a folder neither the group nor everyone can write: `mcp::trusted_executable`),
+  or the text to copy is saved as `<data>/mcp/<client>.txt` (0600, no secret in it, deleted at the next launch) and
+  shown in the file manager. A failure the lawyer cannot mend by pasting sends `mcp-revoke=<connection>`. Revoking
+  deletes the token file and takes the entry out again. The lines are read strictly (`mcp::parse_line`); no log line
+  carries the token, its hash, a configuration or a path. The contract is lexcraft-core's spec
+  `2026-12-08-desktop-local-mcp-design`, sections 5 and 7, and lexcraft-mcp's local entry, which reads the token from
+  the file (it refuses one that is not a regular file of the user's, with group or other permissions). The MCP process
+  itself (`resources/mcp/lexcraft-mcp-local.mjs`) comes from lexcraft-mcp; without it in the build the shell denies the request.
+- **A file an AI application asks for (G-726)** goes into a practice only by the lawyer's click in the shell's own dialog
+  (`src-tauri/src/mcp_file.rs`, `mcp::Mcp::file`): the server has found the file and judged its place, the dialog shows
+  the whole real path, the name, the size and the practice, and Return or Escape refuse (`FILE_BUTTONS`). The dialog has the
+  window as its parent, so on macOS it is an `NSAlert`, whose keys are known; a yes in its first second (`HASTY`) is the
+  second click of a double one, and is asked again. The shell opens
+  no file; it refuses one the system marks as hidden, which the server cannot see. When there is nothing to ask the lawyer
+  gets a notice, and the server hears «no» only once he has closed it: the application must not tell a missing file from a
+  refusal, by words or by time. A path, a file's or a practice's name is never logged. The contract is lexcraft-core's
+  spec `2026-12-08-desktop-local-mcp-design`, section 6.1.
 - **Files the lawyer chooses (Excel)**: the page never names a path. The server writes `LEXCRAFT_PICK id=… mode=<save|open>
   name=… ext=xlsx` (lexcraft-core's `src/work/excel/pick.ts`), the shell opens the system's dialog and answers on its stdin
   with `pick id=… path=<base64>` or `pick id=… cancel` (`src-tauri/src/pick.rs`). One dialog at a time; a path is never
