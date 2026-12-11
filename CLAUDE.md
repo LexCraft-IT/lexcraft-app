@@ -13,19 +13,21 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
-| `core/`, `web/` | submodules: lexcraft-core and lexcraft-web, shallow, at a release tag (core v1.78.0, web v1.78.0); `scripts/check-pins.mjs` |
+| `core/`, `mcp/`, `web/` | submodules: lexcraft-core, lexcraft-mcp and lexcraft-web, shallow, at a release tag (core v1.79.0, web v1.79.0, mcp v1.72.0); `scripts/check-pins.mjs` |
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
-| `scripts/build-resources.mjs` | the core's `build:local` and the web's build, into `src-tauri/resources/` |
+| `scripts/build-resources.mjs` | the core's and lexcraft-mcp's `build:local` and the web's build, into `src-tauri/resources/` |
+| `scripts/mcp-flow.mjs` | the AI applications' connection end to end (T145), on the built resources: the script plays the shell and the AI application |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
 | `docs/releases/` | the users' note of each version, in Italian: the owners put it on the GitHub release once the workflow has published it (`gh release edit vX.Y.Z --notes-file docs/releases/X.Y.Z.md`) |
 | `src-tauri/src/updater.rs`, `.github/workflows/release.yml`, `scripts/updater-manifest.mjs`, `scripts/verify-update.mjs` | automatic updates (G-673): `docs/plans/updater.md` |
 
-The server and the web are never written here: they come from lexcraft-core and lexcraft-web at a release tag.
+The server, the web and the MCP process are never written here: they come from lexcraft-core, lexcraft-web and
+lexcraft-mcp at a release tag.
 
 ## Commands
 
 ```bash
-git submodule update --init                            # core/ and web/ at their pins (not recursive)
+git submodule update --init                            # core/, mcp/ and web/ at their pins (not recursive)
 npm ci && npm test                                     # the configuration's invariants
 node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/build-resources.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml

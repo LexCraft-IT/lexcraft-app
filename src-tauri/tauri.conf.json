@@ -31,6 +31,7 @@
       "binaries/node"
     ],
     "resources": {
+      "resources/mcp/": "mcp/",
       "resources/server/": "server/",
       "resources/web/": "web/"
     },
