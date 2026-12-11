@@ -12,10 +12,11 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
-| `core/`, `web/` | submodules: lexcraft-core and lexcraft-web, shallow, at a release tag (core v1.77.0, web v1.77.0); `scripts/check-pins.mjs` |
+| `core/`, `web/` | submodules: lexcraft-core and lexcraft-web, shallow, at a release tag (core v1.78.0, web v1.78.0); `scripts/check-pins.mjs` |
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
 | `scripts/build-resources.mjs` | the core's `build:local` and the web's build, into `src-tauri/resources/` |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
+| `docs/releases/` | the users' note of each version, in Italian: the owners put it on the GitHub release once the workflow has published it (`gh release edit vX.Y.Z --notes-file docs/releases/X.Y.Z.md`) |
 | `src-tauri/src/updater.rs`, `.github/workflows/release.yml`, `scripts/updater-manifest.mjs`, `scripts/verify-update.mjs` | automatic updates (G-673): `docs/plans/updater.md` |
 
 The server and the web are never written here: they come from lexcraft-core and lexcraft-web at a release tag.
@@ -47,7 +48,7 @@ npx tauri dev                                          # the window, on this com
   The sign-in runs in the system browser (OAuth, PKCE S256, a loopback listener on 127.0.0.1 that answers one
   `GET /callback` and checks `state` and `iss`). The refresh token lives in the keychain (the database key's service,
   account `online-refresh`), never on disk and never sent to the server; the access token lives in memory and on the
-  server's stdin (`access=<token> expires=<unix>`, `access=` to sign out). One worker thread does every refresh:
+  server's stdin (`access=<token> expires=<unix>`, `access=` to sign out). The access token is renewed only when the server asks for one, for a search or the glosse (G-678): never at start-up, never on a timer; the server holds the request a few seconds for it, and with no refresh token kept the shell answers `access=` at once. The glosse ask with `reason=quiet`, which never opens a sign-in. A sign-in made with no refresh token kept registers the device again (LexCraft online deletes a registration thirty days after its connection was revoked). One worker thread does every refresh:
   refresh tokens rotate and a reused one revokes the grant, so two refreshes at once would sign the lawyer out.
   The sign-in starts from the page too (G-659, contract section 7): the web's «Collega» makes the local server write
   `LEXCRAFT_ACCESS_NEEDED reason=user`, and the shell opens the browser at once, with no native dialog (the menu item
@@ -60,6 +61,10 @@ npx tauri dev                                          # the window, on this com
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
+- **Files the lawyer chooses (Excel)**: the page never names a path. The server writes `LEXCRAFT_PICK id=… mode=<save|open>
+  name=… ext=xlsx` (lexcraft-core's `src/work/excel/pick.ts`), the shell opens the system's dialog and answers on its stdin
+  with `pick id=… path=<base64>` or `pick id=… cancel` (`src-tauri/src/pick.rs`). One dialog at a time; a path is never
+  logged.
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
 - **No client data, no signing material** in the repository. Signing arrives with M5 (G-655).
