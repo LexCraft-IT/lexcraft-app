@@ -1,7 +1,7 @@
 {
   "name": "lexcraft-app",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "LexCraft for the desktop: the shell that runs lexcraft-core's local server on an encrypted file, with lexcraft-web in its window",
   "license": "MPL-2.0",
   "scripts": {
