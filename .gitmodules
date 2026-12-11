@@ -6,3 +6,7 @@
 	path = web
 	url = https://github.com/LexCraft-IT/lexcraft-web.git
 	shallow = true
+[submodule "mcp"]
+	path = mcp
+	url = https://github.com/LexCraft-IT/lexcraft-mcp.git
+	shallow = true

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The submodules are pinned at a release tag of their repository (as lexcraft-core pins its own components).
 // DEVELOP_ALLOWED once let `web` sit at a commit of its `develop` until its first release with the session cookie
-// (A.1 step 2); web v1.75.1 is that release, so the set is empty and both submodules must be at a tag. A submodule
+// (A.1 step 2); web v1.75.1 is that release, so the set is empty and the submodules must be at a tag. A submodule
 // named here again may sit at a commit of its `develop`, for a time, with the reason written beside it.
 //   node scripts/check-pins.mjs
 import { execFileSync } from 'node:child_process';
@@ -13,7 +13,7 @@ const git = (cwd, ...args) => execFileSync('git', args, { cwd: path.join(root, c
 const DEVELOP_ALLOWED = new Set();
 let failed = false;
 
-for (const sub of ['core', 'web']) {
+for (const sub of ['core', 'mcp', 'web']) {
   const head = git(sub, 'rev-parse', 'HEAD');
   const tags = git(sub, 'ls-remote', '--tags', 'origin')
     .split('\n')
@@ -27,7 +27,7 @@ for (const sub of ['core', 'web']) {
     git(sub, 'fetch', '--quiet', '--depth=500', 'origin', 'develop');
     try {
       git(sub, 'merge-base', '--is-ancestor', head, 'FETCH_HEAD');
-      console.log(`ok ${sub} at ${head.slice(0, 12)}, a commit of its develop (until its release with the session cookie)`);
+      console.log(`ok ${sub} at ${head.slice(0, 12)}, a commit of its develop (until its release)`);
       continue;
     } catch { /* not an ancestor */ }
   }
