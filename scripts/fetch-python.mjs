@@ -94,7 +94,8 @@ async function main() {
 
   // The packages, by the interpreter just checked: only the pinned wheels, nothing resolved, nothing built.
   const python = path.join(pythonDir, archive.python);
-  execFileSync(python, ['-I', '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--no-cache-dir',
+  // --isolated: -I keeps Python from the user's site, not pip from its own configuration files (an index named there).
+  execFileSync(python, ['-I', '-m', 'pip', 'install', '--isolated', '--quiet', '--disable-pip-version-check', '--no-cache-dir',
     '--require-hashes', '--only-binary=:all:', '--no-deps', '--no-compile',
     '-r', path.join(root, 'scripts/python', `${triple}.txt`)], { stdio: 'inherit', env: { PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? '' } });
 
@@ -109,6 +110,11 @@ async function main() {
     cpSync(path.join(visualex, name), path.join(target, name), { recursive: true, filter: (from) => !SKIPPED.has(path.basename(from)) });
   }
   cpSync(path.join(root, 'core/version.txt'), path.join(scrapersDir, 'version.txt'));
+
+  // The bytecode, once, here: the app runs Python with -B, so nothing is written into its own folder at run time (a
+  // signed app's seal, a per-user install's files). `unchecked-hash`: valid whatever the files' times after copying.
+  execFileSync(python, ['-I', '-m', 'compileall', '-q', '-j', '0', '--invalidation-mode', 'unchecked-hash', pythonDir, scrapersDir],
+    { stdio: 'inherit', env: { PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? '' } });
 
   const mb = (n) => `${(n / 1024 / 1024).toFixed(1)} MB`;
   console.log(`[fetch-python] Python ${PYTHON} for ${triple}, SHA-256 checked, its packages hash-pinned: python ${mb(sizeOf(pythonDir))}, scrapers ${mb(sizeOf(scrapersDir))}`);

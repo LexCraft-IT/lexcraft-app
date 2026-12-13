@@ -152,24 +152,27 @@ impl scrapers::Host for TauriSources {
         key::random_urlsafe().ok()
     }
 
-    fn ask(&self, _first: bool) -> Option<scrapers::Mode> {
-        let [local, hosted, later] = scrapers::BUTTONS;
-        let mut dialog = self
-            .handle
-            .dialog()
-            .message(scrapers::question(self.online))
-            .title(scrapers::QUESTION_TITLE)
-            .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::YesNoCancelCustom(local.into(), hosted.into(), later.into()));
-        // On the window, as the AI applications' consent (mcp.rs): an NSAlert, whose Return is the first button and whose
-        // Escape is the third. Without a parent the plugin shows a notification, which answered by itself.
+    fn online(&self) -> bool {
+        self.online
+    }
+
+    fn ask(&self, shown: &scrapers::Dialog) -> Option<String> {
+        let buttons = match shown.buttons.as_slice() {
+            [first, second, third] => MessageDialogButtons::YesNoCancelCustom((*first).into(), (*second).into(), (*third).into()),
+            // Two: a dismissed dialog answers the second, «Più tardi».
+            [first, second] => MessageDialogButtons::OkCancelCustom((*first).into(), (*second).into()),
+            _ => return None,
+        };
+        let mut dialog = self.handle.dialog().message(shown.text.clone()).title(shown.title).kind(MessageDialogKind::Info).buttons(buttons);
+        // On the window, as the AI applications' consent (mcp.rs): an NSAlert, whose Return is the first button. Without a
+        // parent the plugin shows a notification, which answered by itself.
         match self.handle.get_webview_window("main") {
             Some(window) => dialog = dialog.parent(&window),
             None => return None,
         }
         let result = dialog.blocking_show_with_result();
         match result {
-            tauri_plugin_dialog::MessageDialogResult::Custom(label) => scrapers::answer(&label),
+            tauri_plugin_dialog::MessageDialogResult::Custom(label) => Some(label),
             _ => None,
         }
     }
@@ -227,7 +230,7 @@ fn setup_menu(handle: &AppHandle) {
         let folder = (!dev).then(|| MenuItem::with_id(handle, FOLDER_MENU_ID, "Cartella delle pratiche…", true, None::<&str>)).transpose()?;
         let sign_in = online.then(|| MenuItem::with_id(handle, SIGN_IN_MENU_ID, "Accedi a LexCraft online…", true, None::<&str>)).transpose()?;
         let sign_out = online.then(|| MenuItem::with_id(handle, SIGN_OUT_MENU_ID, "Esci da LexCraft online", true, None::<&str>)).transpose()?;
-        let sources = MenuItem::with_id(handle, SOURCES_MENU_ID, "Fonti…", true, None::<&str>)?;
+        let sources = MenuItem::with_id(handle, SOURCES_MENU_ID, "Fonti e dati…", true, None::<&str>)?;
         let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
         let separator = PredefinedMenuItem::separator(handle)?;
         let mut entries: Vec<&dyn IsMenuItem<Wry>> = Vec::new();
@@ -285,7 +288,7 @@ fn setup_menu(handle: &AppHandle) {
         SOURCES_MENU_ID => {
             if let Some(sources) = app.state::<SourcesSlot>().0.get() {
                 let sources = Arc::clone(sources);
-                std::thread::spawn(move || sources.choose(false));
+                std::thread::spawn(move || sources.choose(true));
             }
         }
         // The server stops at RunEvent::Exit.
@@ -466,7 +469,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     std::fs::create_dir_all(paths.data.join("sources")).map_err(|e| fail(e.to_string()))?;
     let _ = handle.state::<SourcesSlot>().0.set(Arc::clone(&sources));
     let telling = Arc::clone(&sources);
-    let on_mode = move |mode: scrapers::Mode| telling.mode_changed(mode);
+    let on_settings = move |settings: scrapers::Settings| telling.settings_changed(settings);
     let notices = handle.clone();
     let on_notice = move |notice: notify::Notice| {
         let _ = notices.notification().builder().title("LexCraft").body(notice.text).show();
@@ -483,7 +486,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let picker = pick::Picker::new(move |request| choose_workbook(&dialogs, request));
     let asked = Arc::clone(&picker);
     let on_pick = move |request: pick::Request| asked.dispatch(request);
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_mode) {
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())

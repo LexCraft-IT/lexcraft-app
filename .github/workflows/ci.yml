@@ -77,6 +77,8 @@ jobs:
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored the_system_store_keeps_the_key
       # The shell's own start and stop of that server: READY, one process per folder, stdin closed, the folder again.
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored the_local_server
+      # The scrapers' process with the Python the app ships: started, handed over, restarted, stopped with nothing left.
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored the_scrapers --test-threads 1
       # The core's own flow (19 checks) against the server just built, run by the Node binary the app will ship.
       - name: The local server's flow, with the shipped Node
         shell: bash
