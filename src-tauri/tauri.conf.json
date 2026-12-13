@@ -32,6 +32,8 @@
     ],
     "resources": {
       "resources/mcp/": "mcp/",
+      "resources/python/": "python/",
+      "resources/scrapers/": "scrapers/",
       "resources/server/": "server/",
       "resources/web/": "web/"
     },
