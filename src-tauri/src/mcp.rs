@@ -25,8 +25,11 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The entry's name in every client's configuration.
-pub const ENTRY_NAME: &str = "lexcraft";
+/// The entry's name in every client's configuration: the server is «LexCraft (app)», `lexcraft-app` (lexcraft-core's
+/// spec `2026-12-13-mcp-web-app-design.md`, T170), beside the online one, `lexcraft-web`.
+pub const ENTRY_NAME: &str = "lexcraft-app";
+/// The name this app wrote before T170: taken out when the new entry goes in or comes out, if it is this app's.
+pub const OLD_ENTRY_NAME: &str = "lexcraft";
 /// Where the MCP process the app ships lives, under the resources.
 pub const SCRIPT_RESOURCE: &str = "mcp/lexcraft-mcp-local.mjs";
 /// The folder of the shell's own files for the AI applications, under the app's data folder: the token files and the
@@ -414,24 +417,46 @@ fn edit_config(path: &Path, create: bool, edit: impl FnOnce(&mut Map<String, Val
     Ok(())
 }
 
-/// Adds or replaces `mcpServers.lexcraft`; creates `{ "mcpServers": {…} }` when the file is not there yet.
+/// Whether an entry is one this app wrote: it names the token file the app keeps (`LEXCRAFT_MCP_TOKEN_FILE`). Another
+/// program's entry under the old name is never touched.
+fn is_ours(entry: &Value) -> bool {
+    entry.get("env").and_then(|env| env.get("LEXCRAFT_MCP_TOKEN_FILE")).is_some()
+}
+
+/// Takes out the entry this app wrote under its old name, if it is there and ours; whether it did.
+fn remove_old(servers: &mut Map<String, Value>) -> bool {
+    if servers.get(OLD_ENTRY_NAME).is_some_and(is_ours) {
+        servers.shift_remove(OLD_ENTRY_NAME);
+        true
+    } else {
+        false
+    }
+}
+
+/// Adds or replaces `mcpServers.lexcraft-app`, and takes out the app's own entry under the old name; creates
+/// `{ "mcpServers": {…} }` when the file is not there yet.
 pub fn write_entry(path: &Path, entry: &Value) -> Result<(), ConfigError> {
     edit_config(path, true, |servers| {
+        remove_old(servers);
         servers.insert(ENTRY_NAME.into(), entry.clone());
         true
     })
 }
 
-/// Takes `mcpServers.lexcraft` out; nothing to do (and nothing written) when the file or the entry is not there.
+/// Takes `mcpServers.lexcraft-app` out, and the app's own entry under the old name; nothing to do (and nothing
+/// written) when the file or the entries are not there.
 pub fn remove_entry(path: &Path) -> Result<(), ConfigError> {
-    edit_config(path, false, |servers| servers.shift_remove(ENTRY_NAME).is_some())
+    edit_config(path, false, |servers| {
+        let old = remove_old(servers);
+        servers.shift_remove(ENTRY_NAME).is_some() || old
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Claude Code
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// `mcp add --scope user lexcraft -e … -e … -- <node> <script>`, as a list of arguments (never through a shell).
+/// `mcp add --scope user lexcraft-app -e … -e … -- <node> <script>`, as a list of arguments (never through a shell).
 pub fn code_add_args(launcher: &Launcher, token_file: &Path, address: &str) -> Option<Vec<String>> {
     Some(
         [
@@ -453,6 +478,7 @@ pub fn code_add_args(launcher: &Launcher, token_file: &Path, address: &str) -> O
     )
 }
 
+/// `mcp remove --scope user lexcraft-app`.
 pub fn code_remove_args() -> Vec<String> {
     ["mcp", "remove", "--scope", "user", ENTRY_NAME].map(str::to_owned).to_vec()
 }
@@ -962,7 +988,8 @@ impl<H: Host> Mcp<H> {
                         self.hand_over(connection, client, "Non ho trovato Claude Code su questo computer.", &body);
                     }
                     Some(program) => {
-                        // An older entry would make `add` fail: out of the way first, whatever the answer.
+                        // An older entry would make `add` fail: out of the way first, whatever the answer. The entry under
+                        // the old name (`lexcraft`, before T170) is left: nothing here can tell it is this app's.
                         let _ = self.host.run(&program, &code_remove_args());
                         if self.host.run(&program, &args) {
                             self.host.tell(DIALOG_TITLE, "Claude Code è collegato al tuo Work. Apri una nuova sessione di Claude Code per usarlo.");
@@ -1066,8 +1093,10 @@ impl<H: Host> Mcp<H> {
                     note(&format!("claude desktop's entry not removed ({})", kind(&error)));
                     self.host.tell(
                         DIALOG_TITLE,
-                        "Il collegamento di Claude (app da scrivania) è revocato e non funziona più, ma non sono riuscito a togliere la voce \"lexcraft\" \
-                         dal suo file di configurazione: puoi toglierla a mano da \"mcpServers\".",
+                        &format!(
+                            "Il collegamento di Claude (app da scrivania) è revocato e non funziona più, ma non sono riuscito a togliere la voce \"{ENTRY_NAME}\" \
+                             dal suo file di configurazione: puoi toglierla a mano da \"mcpServers\"."
+                        ),
                     );
                 }
             }
@@ -1080,8 +1109,10 @@ impl<H: Host> Mcp<H> {
                 }
                 None => self.host.tell(
                     DIALOG_TITLE,
-                    "Il collegamento di Claude Code è revocato e non funziona più, ma non ho trovato Claude Code per togliere la voce: \
-                     puoi farlo con «claude mcp remove --scope user lexcraft».",
+                    &format!(
+                        "Il collegamento di Claude Code è revocato e non funziona più, ma non ho trovato Claude Code per togliere la voce: \
+                         puoi farlo con «claude mcp remove --scope user {ENTRY_NAME}»."
+                    ),
                 ),
             },
             Client::Other => {}
@@ -1089,7 +1120,7 @@ impl<H: Host> Mcp<H> {
     }
 }
 
-/// `"lexcraft": { … }`, the entry as it is pasted.
+/// `"lexcraft-app": { … }`, the entry as it is pasted.
 fn snippet(entry: &Value) -> String {
     format!("\"{ENTRY_NAME}\": {}", serde_json::to_string_pretty(entry).unwrap_or_default())
 }
@@ -1277,7 +1308,7 @@ mod tests {
         let dir = Dir::new();
         let path = dir.join("claude_desktop_config.json");
         write_entry(&path, &entry("T1")).unwrap();
-        assert_eq!(read_json(&path), json!({ "mcpServers": { "lexcraft": entry("T1") } }));
+        assert_eq!(read_json(&path), json!({ "mcpServers": { "lexcraft-app": entry("T1") } }));
         assert!(!backup_path(&path).exists(), "there was nothing to keep");
     }
 
@@ -1296,10 +1327,10 @@ mod tests {
         let path = dir.join("c.json");
         fs::write(&path, "{}").unwrap();
         write_entry(&path, &entry("T")).unwrap();
-        assert_eq!(read_json(&path), json!({ "mcpServers": { "lexcraft": entry("T") } }));
+        assert_eq!(read_json(&path), json!({ "mcpServers": { "lexcraft-app": entry("T") } }));
         fs::write(&path, "  \n").unwrap();
         write_entry(&path, &entry("T2")).unwrap();
-        assert_eq!(read_json(&path), json!({ "mcpServers": { "lexcraft": entry("T2") } }));
+        assert_eq!(read_json(&path), json!({ "mcpServers": { "lexcraft-app": entry("T2") } }));
     }
 
     #[test]
@@ -1313,9 +1344,9 @@ mod tests {
         let value: Value = serde_json::from_str(&text).unwrap();
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&value), ["theme", "mcpServers", "numbers", "last"]);
-        assert_eq!(keys(&value["mcpServers"]), ["zeta", "alpha", "lexcraft"]);
+        assert_eq!(keys(&value["mcpServers"]), ["zeta", "alpha", "lexcraft-app"]);
         let mut expected: Value = serde_json::from_str(original).unwrap();
-        expected["mcpServers"]["lexcraft"] = entry("T");
+        expected["mcpServers"]["lexcraft-app"] = entry("T");
         assert_eq!(value, expected);
         assert!(text.ends_with('\n'));
     }
@@ -1324,11 +1355,33 @@ mod tests {
     fn an_existing_lexcraft_entry_is_replaced_in_place() {
         let dir = Dir::new();
         let path = dir.join("c.json");
-        fs::write(&path, r#"{"mcpServers":{"a":{},"lexcraft":{"command":"old"},"b":{}}}"#).unwrap();
+        fs::write(&path, r#"{"mcpServers":{"a":{},"lexcraft-app":{"command":"old"},"b":{}}}"#).unwrap();
         write_entry(&path, &entry("NEW")).unwrap();
         let value = read_json(&path);
-        assert_eq!(value["mcpServers"]["lexcraft"], entry("NEW"));
-        assert_eq!(value["mcpServers"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "lexcraft", "b"]);
+        assert_eq!(value["mcpServers"]["lexcraft-app"], entry("NEW"));
+        assert_eq!(value["mcpServers"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "lexcraft-app", "b"]);
+    }
+
+    #[test]
+    fn the_apps_entry_under_the_old_name_goes_and_another_programs_stays() {
+        let dir = Dir::new();
+        let path = dir.join("c.json");
+        // Before T170 the app wrote `lexcraft`: its own (it names the token file) goes when the new one goes in.
+        let old = serde_json::to_string(&entry("OLD")).unwrap();
+        fs::write(&path, format!(r#"{{"mcpServers":{{"a":{{}},"lexcraft":{old}}}}}"#)).unwrap();
+        write_entry(&path, &entry("NEW")).unwrap();
+        let value = read_json(&path);
+        assert_eq!(value["mcpServers"].as_object().unwrap().keys().collect::<Vec<_>>(), ["a", "lexcraft-app"]);
+        // And when the app's entry is taken out.
+        fs::write(&path, format!(r#"{{"mcpServers":{{"lexcraft":{old},"b":{{}}}}}}"#)).unwrap();
+        remove_entry(&path).unwrap();
+        assert_eq!(read_json(&path), json!({ "mcpServers": { "b": {} } }));
+        // Someone else's `lexcraft` is not the app's to touch.
+        fs::write(&path, r#"{"mcpServers":{"lexcraft":{"command":"altro"}}}"#).unwrap();
+        write_entry(&path, &entry("NEW")).unwrap();
+        assert_eq!(read_json(&path)["mcpServers"]["lexcraft"], json!({ "command": "altro" }));
+        remove_entry(&path).unwrap();
+        assert_eq!(read_json(&path), json!({ "mcpServers": { "lexcraft": { "command": "altro" } } }));
     }
 
     #[test]
@@ -1410,7 +1463,7 @@ mod tests {
     fn revoking_takes_only_the_entry_out() {
         let dir = Dir::new();
         let path = dir.join("c.json");
-        fs::write(&path, r#"{"x":1,"mcpServers":{"a":{"command":"a"},"lexcraft":{"command":"l"},"b":{"command":"b"}}}"#).unwrap();
+        fs::write(&path, r#"{"x":1,"mcpServers":{"a":{"command":"a"},"lexcraft-app":{"command":"l"},"b":{"command":"b"}}}"#).unwrap();
         remove_entry(&path).unwrap();
         let value = read_json(&path);
         assert_eq!(value, json!({ "x": 1, "mcpServers": { "a": { "command": "a" }, "b": { "command": "b" } } }));
@@ -1440,11 +1493,11 @@ mod tests {
         assert_eq!(
             args,
             [
-                "mcp", "add", "--scope", "user", "lexcraft", "-e", "LEXCRAFT_MCP_TOKEN_FILE=/data/mcp/token-claude-code", "-e", "LEXCRAFT_MCP_ADDRESS=/data/mcp.sock", "--",
+                "mcp", "add", "--scope", "user", "lexcraft-app", "-e", "LEXCRAFT_MCP_TOKEN_FILE=/data/mcp/token-claude-code", "-e", "LEXCRAFT_MCP_ADDRESS=/data/mcp.sock", "--",
                 "/Applications/LexCraft.app/Contents/MacOS/node", "/Applications/LexCraft.app/Contents/Resources/mcp/lexcraft-mcp-local.mjs",
             ]
         );
-        assert_eq!(code_remove_args(), ["mcp", "remove", "--scope", "user", "lexcraft"]);
+        assert_eq!(code_remove_args(), ["mcp", "remove", "--scope", "user", "lexcraft-app"]);
     }
 
     #[test]
@@ -1452,7 +1505,7 @@ mod tests {
         let spaced = Launcher { node: "/Applications/My LexCraft.app/node".into(), script: "/it's/x.mjs".into() };
         let args = code_add_args(&spaced, Path::new("/data dir/mcp/token-claude-code"), "/data dir/mcp.sock").unwrap();
         let unix = code_command_text(&args, false);
-        assert!(unix.starts_with("claude mcp add --scope user lexcraft -e 'LEXCRAFT_MCP_TOKEN_FILE=/data dir/mcp/token-claude-code' -e 'LEXCRAFT_MCP_ADDRESS=/data dir/mcp.sock' -- "));
+        assert!(unix.starts_with("claude mcp add --scope user lexcraft-app -e 'LEXCRAFT_MCP_TOKEN_FILE=/data dir/mcp/token-claude-code' -e 'LEXCRAFT_MCP_ADDRESS=/data dir/mcp.sock' -- "));
         assert!(unix.ends_with("'/Applications/My LexCraft.app/node' '/it'\\''s/x.mjs'"));
         let windows = Launcher { node: r"C:\Program Files\LexCraft\node.exe".into(), script: r"C:\Program Files\LexCraft\resources\mcp\lexcraft-mcp-local.mjs".into() };
         let args = code_add_args(&windows, Path::new(r"C:\Users\a\AppData\Local\it.lexcraft.app\mcp\token-claude-code"), r"\\.\pipe\lexcraft-mcp-ab12").unwrap();
@@ -1681,10 +1734,10 @@ mod tests {
         let value = read_json(&rig.config);
         let token_file = rig.data.join("mcp").join("token-claude-desktop");
         assert_eq!(
-            value["mcpServers"]["lexcraft"]["env"],
+            value["mcpServers"]["lexcraft-app"]["env"],
             json!({ "LEXCRAFT_MCP_TOKEN_FILE": token_file.to_str().unwrap(), "LEXCRAFT_MCP_ADDRESS": "/data/mcp.sock" })
         );
-        assert_eq!(value["mcpServers"]["lexcraft"]["command"], "/app/node");
+        assert_eq!(value["mcpServers"]["lexcraft-app"]["command"], "/app/node");
         // The token is in its file and in no other file of the rig, the configuration included.
         assert_eq!(fs::read_to_string(&token_file).unwrap(), token);
         assert!(!fs::read_to_string(&rig.config).unwrap().contains(&token));
@@ -1764,7 +1817,7 @@ mod tests {
         let file = rig.data.join("mcp").join("claude-desktop.txt");
         let text = fs::read_to_string(&file).unwrap();
         assert!(!text.contains(&token), "the text to copy never holds the token");
-        assert!(text.contains("LEXCRAFT_MCP_TOKEN_FILE") && text.contains("\"lexcraft\": {") && text.contains("mcpServers"));
+        assert!(text.contains("LEXCRAFT_MCP_TOKEN_FILE") && text.contains("\"lexcraft-app\": {") && text.contains("mcpServers"));
         assert_eq!(fs::read_to_string(rig.data.join("mcp").join("token-claude-desktop")).unwrap(), token);
         assert_eq!(*rig.world.revealed.lock().unwrap(), [file.clone()]);
         assert!(rig.told()[0].contains("non l'ho toccato") && rig.told()[0].contains(&file.display().to_string()));
@@ -1786,7 +1839,7 @@ mod tests {
         rig.connect(REQUEST, Client::Other, Access::Full);
         rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
         let text = fs::read_to_string(rig.data.join("mcp").join("other.txt")).unwrap();
-        assert!(text.contains("\"lexcraft\": {") && text.contains("LEXCRAFT_MCP_ADDRESS"));
+        assert!(text.contains("\"lexcraft-app\": {") && text.contains("LEXCRAFT_MCP_ADDRESS"));
         assert!(!rig.config.exists(), "no configuration of Claude desktop is touched");
         assert_eq!(rig.sink.lines().len(), 1);
     }
@@ -1818,7 +1871,8 @@ mod tests {
         let runs = rig.world.runs.lock().unwrap().clone();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0], code_remove_args(), "an older entry first");
-        assert_eq!(runs[1][..5], ["mcp", "add", "--scope", "user", "lexcraft"]);
+        assert!(runs.iter().all(|run| run[..] != ["mcp", "remove", "--scope", "user", "lexcraft"]), "the old name is not the app's to remove");
+        assert_eq!(runs[1][..5], ["mcp", "add", "--scope", "user", "lexcraft-app"]);
         let token_file = rig.data.join("mcp").join("token-claude-code");
         assert!(runs[1].contains(&format!("LEXCRAFT_MCP_TOKEN_FILE={}", token_file.display())));
         assert!(runs.iter().flatten().all(|arg| !arg.contains(&token)), "the token is on no command line");
@@ -1864,7 +1918,7 @@ mod tests {
         fs::write(&rig.config, r#"{"mcpServers":{"other":{"command":"o"}}}"#).unwrap();
         rig.connect(REQUEST, Client::ClaudeDesktop, Access::Full);
         rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
-        assert!(read_json(&rig.config)["mcpServers"]["lexcraft"].is_object());
+        assert!(read_json(&rig.config)["mcpServers"]["lexcraft-app"].is_object());
         rig.mcp.process(Event::Revoked { connection: CONNECTION.into(), client: Client::ClaudeDesktop });
         assert_eq!(read_json(&rig.config), json!({ "mcpServers": { "other": { "command": "o" } } }));
         // Another application: nothing to take out.
