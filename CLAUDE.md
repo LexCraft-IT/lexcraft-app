@@ -77,7 +77,8 @@ npx tauri dev                                          # the window, on this com
   (`LEXCRAFT_MCP_TOKEN_FILE`), never the token. Then `mcpServers.lexcraft-app` («LexCraft (app)», T170; the app's own
   entry under the old name `lexcraft`, recognised by its token file, is taken out with it) goes into Claude desktop's configuration (a
   copy `.lexcraft-backup` beside it, an atomic write, 0600, a symbolic link never followed, a file that does not parse
-  never touched), or `claude mcp remove` of the old name, then `claude mcp add --scope user lexcraft-app …` runs (arguments as a list, never through a shell; only
+  never touched), or `claude mcp add --scope user lexcraft-app …` runs (Claude Code's entry under the old name is
+  left: nothing tells the app it is its own; the lawyer removes it with `claude mcp remove --scope user lexcraft`) (arguments as a list, never through a shell; only
   a `claude` that the user or root owns, in a folder neither the group nor everyone can write: `mcp::trusted_executable`),
   or the text to copy is saved as `<data>/mcp/<client>.txt` (0600, no secret in it, deleted at the next launch) and
   shown in the file manager. A failure the lawyer cannot mend by pasting sends `mcp-revoke=<connection>`. Revoking

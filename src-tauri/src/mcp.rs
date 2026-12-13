@@ -478,11 +478,6 @@ pub fn code_add_args(launcher: &Launcher, token_file: &Path, address: &str) -> O
     )
 }
 
-/// `mcp remove --scope user lexcraft`: the entry this app added to Claude Code under its old name (before T170).
-pub fn code_remove_old_args() -> Vec<String> {
-    ["mcp", "remove", "--scope", "user", OLD_ENTRY_NAME].map(str::to_owned).to_vec()
-}
-
 /// `mcp remove --scope user lexcraft-app`.
 pub fn code_remove_args() -> Vec<String> {
     ["mcp", "remove", "--scope", "user", ENTRY_NAME].map(str::to_owned).to_vec()
@@ -993,9 +988,8 @@ impl<H: Host> Mcp<H> {
                         self.hand_over(connection, client, "Non ho trovato Claude Code su questo computer.", &body);
                     }
                     Some(program) => {
-                        // An older entry would make `add` fail: out of the way first, whatever the answer; and the one
-                        // under the old name, which would stay beside it.
-                        let _ = self.host.run(&program, &code_remove_old_args());
+                        // An older entry would make `add` fail: out of the way first, whatever the answer. The entry under
+                        // the old name (`lexcraft`, before T170) is left: nothing here can tell it is this app's.
                         let _ = self.host.run(&program, &code_remove_args());
                         if self.host.run(&program, &args) {
                             self.host.tell(DIALOG_TITLE, "Claude Code è collegato al tuo Work. Apri una nuova sessione di Claude Code per usarlo.");
@@ -1099,8 +1093,10 @@ impl<H: Host> Mcp<H> {
                     note(&format!("claude desktop's entry not removed ({})", kind(&error)));
                     self.host.tell(
                         DIALOG_TITLE,
-                        "Il collegamento di Claude (app da scrivania) è revocato e non funziona più, ma non sono riuscito a togliere la voce \"lexcraft\" \
-                         dal suo file di configurazione: puoi toglierla a mano da \"mcpServers\".",
+                        &format!(
+                            "Il collegamento di Claude (app da scrivania) è revocato e non funziona più, ma non sono riuscito a togliere la voce \"{ENTRY_NAME}\" \
+                             dal suo file di configurazione: puoi toglierla a mano da \"mcpServers\"."
+                        ),
                     );
                 }
             }
@@ -1113,8 +1109,10 @@ impl<H: Host> Mcp<H> {
                 }
                 None => self.host.tell(
                     DIALOG_TITLE,
-                    "Il collegamento di Claude Code è revocato e non funziona più, ma non ho trovato Claude Code per togliere la voce: \
-                     puoi farlo con «claude mcp remove --scope user lexcraft».",
+                    &format!(
+                        "Il collegamento di Claude Code è revocato e non funziona più, ma non ho trovato Claude Code per togliere la voce: \
+                         puoi farlo con «claude mcp remove --scope user {ENTRY_NAME}»."
+                    ),
                 ),
             },
             Client::Other => {}
@@ -1500,7 +1498,6 @@ mod tests {
             ]
         );
         assert_eq!(code_remove_args(), ["mcp", "remove", "--scope", "user", "lexcraft-app"]);
-        assert_eq!(code_remove_old_args(), ["mcp", "remove", "--scope", "user", "lexcraft"]);
     }
 
     #[test]
@@ -1872,15 +1869,15 @@ mod tests {
         let token = rig.token_of(REQUEST);
         rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
         let runs = rig.world.runs.lock().unwrap().clone();
-        assert_eq!(runs.len(), 3);
-        assert_eq!(runs[0], code_remove_old_args(), "the entry under the name before T170 first");
-        assert_eq!(runs[1], code_remove_args(), "then an older entry");
-        assert_eq!(runs[2][..5], ["mcp", "add", "--scope", "user", "lexcraft-app"]);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], code_remove_args(), "an older entry first");
+        assert!(runs.iter().all(|run| run[..] != ["mcp", "remove", "--scope", "user", "lexcraft"]), "the old name is not the app's to remove");
+        assert_eq!(runs[1][..5], ["mcp", "add", "--scope", "user", "lexcraft-app"]);
         let token_file = rig.data.join("mcp").join("token-claude-code");
-        assert!(runs[2].contains(&format!("LEXCRAFT_MCP_TOKEN_FILE={}", token_file.display())));
+        assert!(runs[1].contains(&format!("LEXCRAFT_MCP_TOKEN_FILE={}", token_file.display())));
         assert!(runs.iter().flatten().all(|arg| !arg.contains(&token)), "the token is on no command line");
         assert_eq!(fs::read_to_string(&token_file).unwrap(), token);
-        assert!(runs[2].contains(&"LEXCRAFT_MCP_ADDRESS=/data/mcp.sock".to_owned()));
+        assert!(runs[1].contains(&"LEXCRAFT_MCP_ADDRESS=/data/mcp.sock".to_owned()));
         assert_eq!(rig.sink.lines().len(), 1);
         assert!(rig.told()[0].starts_with("Claude Code è collegato"));
         // Revoked in the page: its own `remove`.
