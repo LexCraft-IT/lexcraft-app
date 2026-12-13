@@ -471,6 +471,8 @@ mod tests {
         for path in ["//evil.example", "/\\evil.example", "evil.example", "@evil.example", ""] {
             assert_eq!(web_page_url("https://app.lexcraft.it", path), None, "{path:?}");
         }
+        // An encoded double slash is a path, not another host: it stays on the origin.
+        assert_eq!(web_page_url("https://app.lexcraft.it", "/%2F%2Fevil.example"), Some("https://app.lexcraft.it/%2F%2Fevil.example".to_owned()));
         // A user-info lookalike stays a path on the origin's host.
         assert_eq!(web_page_url("https://app.lexcraft.it", "/@evil.example"), Some("https://app.lexcraft.it/@evil.example".to_owned()));
     }
