@@ -759,7 +759,7 @@ mod tests {
     fn rig(script: PathBuf) -> (Arc<Sources<Arc<Quiet>>>, Arc<Quiet>, Captured, tempdir::Dir) {
         let dir = tempdir::Dir::new();
         let host = Arc::new(Quiet::default());
-        let timings = Timings { ready: Duration::from_secs(60), grace: Duration::from_secs(3), backoff: Duration::from_millis(50), question_delay: Duration::ZERO, hasty: Duration::ZERO };
+        let timings = Timings { ready: Duration::from_secs(240), grace: Duration::from_secs(3), backoff: Duration::from_millis(50), question_delay: Duration::ZERO, hasty: Duration::ZERO };
         let paths = Paths { python: resources().join(PYTHON_RESOURCE), script, data: dir.0.join("data"), logs: dir.0.join("logs") };
         std::fs::create_dir_all(&paths.data).unwrap();
         std::fs::create_dir_all(&paths.logs).unwrap();
@@ -809,9 +809,23 @@ mod tests {
     #[test]
     #[ignore]
     fn the_scrapers_start_are_handed_over_and_stop_with_nothing_left() {
-        let (sources, host, captured, _dir) = rig(resources().join(SCRIPT_RESOURCE));
+        let (sources, host, captured, dir) = rig(resources().join(SCRIPT_RESOURCE));
         sources.want(true);
-        wait_for("the handoff", 60_000, || handoff_port(&captured.lines()).is_some());
+        // A cold runner (Windows, its scanner on 250 MB of new files) imports the service slowly: what it said, if not.
+        let end = Instant::now() + Duration::from_secs(240);
+        while handoff_port(&captured.lines()).is_none() {
+            if Instant::now() > end {
+                let read = |name: &str| std::fs::read_to_string(dir.0.join("logs").join(name)).unwrap_or_default();
+                panic!(
+                    "no handoff in time\nhost: {:?}\nserver lines: {:?}\nstderr: {}\nlog: {}",
+                    host.logged.lock().unwrap(),
+                    captured.lines(),
+                    read("scrapers-stderr.log"),
+                    read("scrapers.log")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let port = handoff_port(&captured.lines()).unwrap();
         let secret = captured.lines().iter().rev().find_map(|l| l.split("secret=").nth(1).map(str::to_owned)).unwrap();
         assert!(get(port, None).unwrap().contains(" 401"), "no secret, refused");
@@ -823,7 +837,7 @@ mod tests {
         assert_eq!(host.secrets.load(Ordering::SeqCst), 1);
         // Back to the computer: a new process with a new secret.
         sources.want(true);
-        wait_for("a second handoff", 60_000, || captured.lines().iter().filter(|l| l.starts_with("scrapers port=")).count() == 2);
+        wait_for("a second handoff", 240_000, || captured.lines().iter().filter(|l| l.starts_with("scrapers port=")).count() == 2);
         assert_eq!(host.secrets.load(Ordering::SeqCst), 2);
         let port = handoff_port(&captured.lines()).unwrap();
         // The shell quits: shutdown returns with the process gone.
