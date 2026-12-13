@@ -61,6 +61,11 @@ npx tauri dev                                          # the window, on this com
   «Collega» again, while the sign-in is open, opens the same authorize address again (the lawyer closed the tab). When
   the token arrives the window comes to the front. A token is written as two lines, `access=<t> expires=<n>` then the same with ` scopes=a,b` (`sources:read` when
   the reply names none): a core that does not read `scopes=` (v1.74.0) keeps the first and drops the second.
+  The page may ask to open a page of LexCraft online in the system browser («Vedi tutta la discussione», Learn's
+  «Apri nel browser»; lexcraft-core's spec `2026-12-13-search-two-views-design` §3.3): the local server writes
+  `LEXCRAFT_OPEN_WEB path=<path>`, and the shell checks the path again (`sidecar::web_page_path`: one leading `/`,
+  printable ASCII, no space or backslash, at most 512 bytes), joins it to the build's origin and opens it; the page
+  never learns the origin, and a build without one opens nothing.
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.

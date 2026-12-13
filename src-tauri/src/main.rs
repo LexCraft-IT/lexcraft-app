@@ -370,6 +370,17 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     // the server is given no origin and never forwards.
     let online = start_online(handle, &service);
     let online_origin = online.as_ref().map(|(origin, _)| origin.as_str().to_owned());
+    // The page's «Vedi tutta la discussione» and «Apri nel browser» (spec 2026-12-13-search-two-views §3.3): a page of
+    // LexCraft online, its path checked again, joined to the build's origin and opened in the system browser.
+    let opening = handle.clone();
+    let open_origin = online_origin.clone();
+    let on_open_web = move |path: String| {
+        let Some(url) = open_origin.as_deref().and_then(|origin| sidecar::web_page_url(origin, &path)) else { return };
+        use tauri_plugin_opener::OpenerExt;
+        if let Err(error) = opening.opener().open_url(url, None::<&str>) {
+            eprintln!("[lexcraft] could not open the web page: {error}");
+        }
+    };
     let online = online.map(|(_, online)| online);
     // The AI applications' connections (spec 2026-12-08-desktop-local-mcp-design, sections 5 and 7): the consent and the
     // configuration are the shell's. The MCP process is launched by the AI application, with the node the app ships.
@@ -400,7 +411,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let picker = pick::Picker::new(move |request| choose_workbook(&dialogs, request));
     let asked = Arc::clone(&picker);
     let on_pick = move |request: pick::Request| asked.dispatch(request);
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp) {
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
