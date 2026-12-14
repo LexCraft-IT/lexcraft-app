@@ -28,6 +28,15 @@ fn is_start_page(url: &Url) -> bool {
     }
 }
 
+/// The window's first page on the local server: the practices (G-789, Guglielmo 14/12: «Pratiche»). The web's own
+/// `/` is the search, a click away in the bar.
+pub const FIRST_PAGE: &str = "/pratiche";
+
+/// The address the window opens once the server is READY: the server's exact origin and `FIRST_PAGE`.
+pub fn first_page(port: u16) -> Result<Url, String> {
+    Url::parse(&format!("http://127.0.0.1:{port}{FIRST_PAGE}")).map_err(|e| e.to_string())
+}
+
 /// The server's exact origin: http, host 127.0.0.1, the READY line's port.
 pub fn is_server(url: &Url, port: Option<u16>) -> bool {
     port.is_some()
@@ -125,6 +134,13 @@ mod tests {
         assert_eq!(decide(&url("https://www.normattiva.it/"), port), Decision::External);
         assert_eq!(decide(&url("mailto:studio@example.it"), port), Decision::External);
         assert_eq!(decide(&url("http://localhost:3000/"), port), Decision::Deny);
+    }
+
+    #[test]
+    fn the_window_opens_on_the_practices_of_the_servers_exact_origin() {
+        let page = first_page(47310).unwrap();
+        assert_eq!(page.as_str(), "http://127.0.0.1:47310/pratiche");
+        assert_eq!(decide(&page, Some(47310)), Decision::Allow);
     }
 
     #[test]
