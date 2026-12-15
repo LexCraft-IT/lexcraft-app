@@ -505,7 +505,8 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         window.set_cookie(window::window_cookie(name, value)).map_err(|e| fail(e.to_string()))?;
     }
     *port.lock().unwrap() = Some(server.port);
-    let page = Url::parse(&format!("http://127.0.0.1:{}/", server.port)).map_err(|e| fail(e.to_string()))?;
+    // The practices first (G-789), on the server's exact origin.
+    let page = window::first_page(server.port).map_err(|e| fail(e))?;
     window.navigate(page).map_err(|e| fail(e.to_string()))?;
     sources.window_ready();
     Ok(server)
