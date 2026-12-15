@@ -13,8 +13,10 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
-| `core/`, `mcp/`, `web/` | submodules: lexcraft-core, lexcraft-mcp and lexcraft-web, shallow, at a release tag (core v1.79.0, web v1.79.0, mcp v1.72.0); `scripts/check-pins.mjs` |
+| `core/`, `mcp/`, `web/` | submodules: lexcraft-core, lexcraft-mcp and lexcraft-web, shallow, at a release tag (core v1.81.0, web v1.81.0, mcp v1.73.0); `scripts/check-pins.mjs` |
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
+| `scripts/fetch-python.mjs`, `scripts/python/<triple>.txt` | the scrapers' Python (lexcraft-core's spec 2026-12-12-desktop-self-hosted-sources §2): CPython 3.12 from python-build-standalone and one wheel per package, every SHA-256 pinned, the core's `requirements-lock.txt` exactly (`scripts/tests/python.test.mjs`); the scrapers from the pinned core, into `src-tauri/resources/{python,scrapers}/` |
+| `src-tauri/src/scrapers.rs` | the scrapers' process beside the server: a new secret on its stdin at each start, its port and the secret handed to the server (`scrapers port=… secret=…`, `scrapers=` when gone), the lawyer's choice of where the sources are read (asked at the first start, G-764; menu «Fonti…») |
 | `scripts/build-resources.mjs` | the core's and lexcraft-mcp's `build:local` and the web's build, into `src-tauri/resources/` |
 | `scripts/mcp-flow.mjs` | the AI applications' connection end to end (T145), on the built resources: the script plays the shell and the AI application |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
@@ -29,7 +31,7 @@ lexcraft-mcp at a release tag.
 ```bash
 git submodule update --init                            # core/, mcp/ and web/ at their pins (not recursive)
 npm ci && npm test                                     # the configuration's invariants
-node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/build-resources.mjs
+node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/fetch-python.mjs && node scripts/build-resources.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 npx tauri dev                                          # the window, on this computer
 ```

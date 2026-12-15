@@ -10,6 +10,7 @@ mod notify;
 mod oauth;
 mod online;
 mod pick;
+mod scrapers;
 mod sidecar;
 mod updater;
 mod window;
@@ -32,6 +33,7 @@ const SHOW_MENU_ID: &str = "show";
 const FOLDER_MENU_ID: &str = "practice-folder";
 const SIGN_IN_MENU_ID: &str = "online-sign-in";
 const SIGN_OUT_MENU_ID: &str = "online-sign-out";
+const SOURCES_MENU_ID: &str = "sources-mode";
 
 /// The running server.
 #[derive(Default)]
@@ -40,6 +42,9 @@ struct Running(Mutex<Option<sidecar::Server>>);
 /// The online sign-in (G-659), once the shell has started it: only in a build that has an online origin.
 #[derive(Default)]
 struct OnlineSlot(OnceLock<online::Online>);
+/// The scrapers' process and the lawyer's choice of where the sources are read (lexcraft-core's spec 2026-12-12).
+#[derive(Default)]
+struct SourcesSlot(OnceLock<Arc<scrapers::Sources<TauriSources>>>);
 
 /// The tray's menu (Windows), kept so that the updater can add its item there too.
 #[derive(Default)]
@@ -73,6 +78,7 @@ fn main() {
         })
         .manage(Running::default())
         .manage(OnlineSlot::default())
+        .manage(SourcesSlot::default())
         .manage(updater::Pending::default())
         .manage(TrayMenu::default())
         .setup(|app| {
@@ -127,8 +133,52 @@ fn main() {
 /// Stops the local server and waits for it (stdin closed, then a grace period): at exit, and before an update
 /// replaces the app (updater.rs). Idempotent.
 pub(crate) fn stop_server(handle: &AppHandle) {
+    if let Some(sources) = handle.state::<SourcesSlot>().0.get() {
+        sources.shutdown();
+    }
     if let Some(server) = handle.state::<Running>().0.lock().unwrap().take() {
         server.stop();
+    }
+}
+
+/// The scrapers' host: a new secret each start, the question in the shell's own dialog, a line in the server's log.
+struct TauriSources {
+    handle: AppHandle,
+    online: bool,
+}
+
+impl scrapers::Host for TauriSources {
+    fn secret(&self) -> Option<String> {
+        key::random_urlsafe().ok()
+    }
+
+    fn online(&self) -> bool {
+        self.online
+    }
+
+    fn ask(&self, shown: &scrapers::Dialog) -> Option<String> {
+        let buttons = match shown.buttons.as_slice() {
+            [first, second, third] => MessageDialogButtons::YesNoCancelCustom((*first).into(), (*second).into(), (*third).into()),
+            // Two: a dismissed dialog answers the second, «Più tardi».
+            [first, second] => MessageDialogButtons::OkCancelCustom((*first).into(), (*second).into()),
+            _ => return None,
+        };
+        let mut dialog = self.handle.dialog().message(shown.text.clone()).title(shown.title).kind(MessageDialogKind::Info).buttons(buttons);
+        // On the window, as the AI applications' consent (mcp.rs): an NSAlert, whose Return is the first button. Without a
+        // parent the plugin shows a notification, which answered by itself.
+        match self.handle.get_webview_window("main") {
+            Some(window) => dialog = dialog.parent(&window),
+            None => return None,
+        }
+        let result = dialog.blocking_show_with_result();
+        match result {
+            tauri_plugin_dialog::MessageDialogResult::Custom(label) => Some(label),
+            _ => None,
+        }
+    }
+
+    fn log(&self, line: &str) {
+        eprintln!("[lexcraft] {line}");
     }
 }
 
@@ -180,6 +230,7 @@ fn setup_menu(handle: &AppHandle) {
         let folder = (!dev).then(|| MenuItem::with_id(handle, FOLDER_MENU_ID, "Cartella delle pratiche…", true, None::<&str>)).transpose()?;
         let sign_in = online.then(|| MenuItem::with_id(handle, SIGN_IN_MENU_ID, "Accedi a LexCraft online…", true, None::<&str>)).transpose()?;
         let sign_out = online.then(|| MenuItem::with_id(handle, SIGN_OUT_MENU_ID, "Esci da LexCraft online", true, None::<&str>)).transpose()?;
+        let sources = MenuItem::with_id(handle, SOURCES_MENU_ID, "Fonti e dati…", true, None::<&str>)?;
         let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
         let separator = PredefinedMenuItem::separator(handle)?;
         let mut entries: Vec<&dyn IsMenuItem<Wry>> = Vec::new();
@@ -189,6 +240,7 @@ fn setup_menu(handle: &AppHandle) {
         if let Some(item) = &folder {
             entries.push(item);
         }
+        entries.push(&sources);
         for item in [&sign_in, &sign_out].into_iter().flatten() {
             entries.push(item);
         }
@@ -229,6 +281,14 @@ fn setup_menu(handle: &AppHandle) {
         SIGN_OUT_MENU_ID => {
             if let Some(online) = app.state::<OnlineSlot>().0.get() {
                 online.sign_out();
+            }
+        }
+        // The question blocks: off the main thread. The server keeps the answer and says it back; only then does the
+        // scrapers' process start or stop.
+        SOURCES_MENU_ID => {
+            if let Some(sources) = app.state::<SourcesSlot>().0.get() {
+                let sources = Arc::clone(sources);
+                std::thread::spawn(move || sources.choose(true));
             }
         }
         // The server stops at RunEvent::Exit.
@@ -395,6 +455,21 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         folder,
         online_origin,
     };
+    // The scrapers' process (spec 2026-12-12 §2, §3): its data in a folder of its own inside the app's, its logs beside
+    // the server's. Started when the server says the computer is the lawyer's choice.
+    let sources = scrapers::Sources::new(
+        TauriSources { handle: handle.clone(), online: paths.online_origin.is_some() },
+        scrapers::Paths {
+            python: resource(handle, scrapers::PYTHON_RESOURCE)?,
+            script: resource(handle, scrapers::SCRIPT_RESOURCE)?,
+            data: paths.data.join("sources"),
+            logs: log_dir.clone(),
+        },
+    );
+    std::fs::create_dir_all(paths.data.join("sources")).map_err(|e| fail(e.to_string()))?;
+    let _ = handle.state::<SourcesSlot>().0.set(Arc::clone(&sources));
+    let telling = Arc::clone(&sources);
+    let on_settings = move |settings: scrapers::Settings| telling.settings_changed(settings);
     let notices = handle.clone();
     let on_notice = move |notice: notify::Notice| {
         let _ = notices.notification().builder().title("LexCraft").body(notice.text).show();
@@ -411,7 +486,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let picker = pick::Picker::new(move |request| choose_workbook(&dialogs, request));
     let asked = Arc::clone(&picker);
     let on_pick = move |request: pick::Request| asked.dispatch(request);
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web) {
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
@@ -424,6 +499,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     }
     mcp.attach(server.input());
     picker.attach(server.input());
+    sources.attach(server.input());
     let window = handle.get_webview_window("main").ok_or_else(|| fail("no main window".into()))?;
     for (name, value) in window::exchange(server.port, &launch).map_err(fail)? {
         window.set_cookie(window::window_cookie(name, value)).map_err(|e| fail(e.to_string()))?;
@@ -432,6 +508,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     // The practices first (G-789), on the server's exact origin.
     let page = window::first_page(server.port).map_err(|e| fail(e))?;
     window.navigate(page).map_err(|e| fail(e.to_string()))?;
+    sources.window_ready();
     Ok(server)
 }
 

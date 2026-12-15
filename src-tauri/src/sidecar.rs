@@ -255,7 +255,8 @@ fn server_command(paths: &Paths) -> Command {
 
 /// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`, its asks for
 /// an access token (`LEXCRAFT_ACCESS_NEEDED`) to `on_needed`, its asks for a file (`LEXCRAFT_PICK`) to `on_pick`, and
-/// its lines about the AI applications' connections (`LEXCRAFT_MCP_*`, read strictly by `mcp::parse_line`) to `on_mcp`;
+/// its lines about the AI applications' connections (`LEXCRAFT_MCP_*`, read strictly by `mcp::parse_line`) to `on_mcp`,
+/// and the lawyer's choices about the sources (`LEXCRAFT_SOURCES_SETTINGS`, `scrapers::parse_settings`) to `on_settings`;
 /// all run on the thread that reads its stdout, so they must not block.
 pub fn start(
     paths: &Paths,
@@ -266,6 +267,7 @@ pub fn start(
     on_pick: impl Fn(crate::pick::Request) + Send + 'static,
     on_mcp: impl Fn(crate::mcp::Event) + Send + 'static,
     on_open_web: impl Fn(String) + Send + 'static,
+    on_settings: impl Fn(crate::scrapers::Settings) + Send + 'static,
 ) -> Result<Server, StartError> {
     std::fs::create_dir_all(&paths.data)?;
     if let Some(dir) = paths.log.parent() {
@@ -316,6 +318,8 @@ pub fn start(
                 on_mcp(event);
             } else if let Some(path) = parse_open_web(&line) {
                 on_open_web(path);
+            } else if let Some(settings) = crate::scrapers::parse_settings(&line) {
+                on_settings(settings);
             }
         }
     });
@@ -630,10 +634,10 @@ mod tests {
         };
         let key = crate::key::new_key().unwrap();
 
-        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY");
+        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY");
         assert!(first.port >= PREFERRED_PORT);
         // A second process on the same folder is refused, with the server's own words.
-        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| ()) {
+        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()) {
             Err(StartError::Exited { stderr, .. }) => assert!(stderr.contains("another LexCraft process"), "{stderr}"),
             Err(other) => panic!("unexpected: {other:?}"),
             Ok(_) => panic!("a second server started on the same folder"),
@@ -643,7 +647,7 @@ mod tests {
         assert_eq!(first.stop(), Some(0));
         assert!(t0.elapsed() < STOP_GRACE);
         // The folder opens again, with the same key.
-        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY again");
+        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY again");
         drop(again);
         let _ = std::fs::remove_dir_all(&work);
     }
