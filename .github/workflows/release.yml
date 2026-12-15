@@ -225,6 +225,13 @@ jobs:
           windows="dist/LexCraft_${VERSION}_x64-setup.exe"
           node scripts/verify-update.mjs src-tauri/tauri.conf.json "$VERSION" "$mac" "$windows"
           node scripts/updater-manifest.mjs "$VERSION" "$mac" "$windows" dist/latest.json
+      # The two installers once more, under names without the version: lexcraft.it and app.lexcraft.it link to
+      # releases/latest/download/LexCraft_aarch64.dmg and LexCraft_x64-setup.exe, so no page changes at a release.
+      # The updater reads only the versioned names above.
+      - name: The installers under fixed names, for the download links
+        run: |
+          cp "dist/LexCraft_${VERSION}_aarch64.dmg" dist/LexCraft_aarch64.dmg
+          cp "dist/LexCraft_${VERSION}_x64-setup.exe" dist/LexCraft_x64-setup.exe
       - name: The release
         env:
           GH_TOKEN: ${{ github.token }}

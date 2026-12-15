@@ -73,6 +73,12 @@ test('the manifest names each platform\'s archive on this release, from the vers
   assert.ok(workflow.includes('dist/LexCraft_${VERSION}_aarch64.app.tar.gz') && workflow.includes('LexCraft_${VERSION}_x64-setup.exe'));
 });
 
+test('the release carries the installers under the fixed names the download links use', () => {
+  // lexcraft.it and app.lexcraft.it link to releases/latest/download/<name>: renaming these breaks both pages.
+  assert.match(jobs.publish, /cp "dist\/LexCraft_\$\{VERSION\}_aarch64\.dmg" dist\/LexCraft_aarch64\.dmg\n/);
+  assert.match(jobs.publish, /cp "dist\/LexCraft_\$\{VERSION\}_x64-setup\.exe" dist\/LexCraft_x64-setup\.exe\n/);
+});
+
 test('the manifest refuses a version that is not X.Y.Z and a missing signature', () => {
   for (const version of ['v0.2.1', '0.2', '0.2.1/../x', '0.2.1-rc.1']) {
     assert.throws(() => manifest({ version, signatures: { 'darwin-aarch64': 'a', 'windows-x86_64': 'a' } }), /not a release version/);
