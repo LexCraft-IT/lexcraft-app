@@ -3,7 +3,8 @@
 # scripts/fetch-python.mjs installs them with `pip install --require-hashes --only-binary=:all: --no-deps`.
 # Regenerate after the core's lock changes: `pip download --only-binary=:all: --no-deps --python-version 3.12
 # --platform <tags> -r requirements-lock.txt` (macOS: `--platform macosx_11_0_arm64 --platform any`; Windows: `--platform win_amd64 --platform any`),
-# then the SHA-256 of each wheel, its file name in the comment.
+# then the SHA-256 of each wheel, its file name in the comment. Left out: playwright, greenlet and pyee
+# (the app has no browser; scripts/tests/python.test.mjs, LEFT_OUT).
 aiocache==0.12.3 --hash=sha256:889086fc24710f431937b87ad3720a289f7fc31c4fd8b68e9f918b9bacd8270d  # aiocache-0.12.3-py2.py3-none-any.whl
 aiofiles==25.1.0 --hash=sha256:abe311e527c862958650f9438e859c1fa7568a141b22abcd015e120e86a85695  # aiofiles-25.1.0-py3-none-any.whl
 aiohappyeyeballs==2.7.1 --hash=sha256:9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472  # aiohappyeyeballs-2.7.1-py3-none-any.whl
@@ -19,7 +20,6 @@ click==8.5.1 --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d0
 cryptography==50.0.2 --hash=sha256:fa8f5efb344d6908a1ce62f4a24e2e5780f825d6f53f5f50ec5ffacac72936cb  # cryptography-50.0.2-cp311-abi3-macosx_11_0_arm64.whl
 flask==3.1.3 --hash=sha256:f4bcbefc124291925f1a26446da31a5178f9483862233b23c0c96a20701f670c  # flask-3.1.3-py3-none-any.whl
 frozenlist==1.8.0 --hash=sha256:f833670942247a14eafbb675458b4e61c82e002a148f49e68257b79296e865c4  # frozenlist-1.8.0-cp312-cp312-macosx_11_0_arm64.whl
-greenlet==3.5.6 --hash=sha256:a5876d0a60355af98d535c47f6cd6eb0f8a432396dab26845d380b92f8412422  # greenlet-3.5.6-cp312-cp312-macosx_11_0_universal2.whl
 h11==0.16.0 --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86  # h11-0.16.0-py3-none-any.whl
 h2==4.4.1 --hash=sha256:0e25f1462b23c9cb82d9eb02e28bc706dac2a68cb457c6a0d74d63c8a2a5d0e6  # h2-4.4.1-py3-none-any.whl
 hpack==4.2.0 --hash=sha256:858ac0b02280fa582b5080d68db0899c62a80375e0e5413a74970c5e518b6986  # hpack-4.2.0-py3-none-any.whl
@@ -32,11 +32,9 @@ lxml==6.1.3 --hash=sha256:0c0710ac085a157b593c38fbcacd950f15c4afa8e2057527185875
 markupsafe==3.0.4 --hash=sha256:0930db9bdc62d22944e10b066448bb65dc9abe9112880c7cab8da54db4284d5f  # markupsafe-3.0.4-cp312-cp312-macosx_11_0_arm64.whl
 multidict==7.2.1 --hash=sha256:d37773029ba034a2cc970b6eeb67dad3bff9d894393c51f6bb1c6b4f563a032c  # multidict-7.2.1-cp312-cp312-macosx_11_0_arm64.whl
 pdfminer-six==20260107 --hash=sha256:366585ba97e80dffa8f00cebe303d2f381884d8637af4ce422f1df3ef38111a9  # pdfminer_six-20260107-py3-none-any.whl
-playwright==1.64.1 --hash=sha256:59f7b041284ce8d1b72098ae50ca48a2d83692eec25154ab5ba79d4b6b4fe8a9  # playwright-1.64.1-py3-none-macosx_11_0_arm64.whl
 priority==2.0.0 --hash=sha256:6f8eefce5f3ad59baf2c080a664037bb4725cd0a790d53d59ab4059288faf6aa  # priority-2.0.0-py3-none-any.whl
 propcache==0.5.4 --hash=sha256:87a3caecf8095e48dc72f84bfa42e23a848cf410cc9cc13031fba4869b706a21  # propcache-0.5.4-cp312-cp312-macosx_11_0_arm64.whl
 pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e  # pycparser-3.12-py3-none-any.whl
-pyee==14.0.0 --hash=sha256:3ac2d3229a9677f7de2c33d7f52fe25b638a46b19c413fea2edc8c6d0a644e4d  # pyee-14.0.0-py3-none-any.whl
 pyyaml==6.0.3 --hash=sha256:fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0  # pyyaml-6.0.3-cp312-cp312-macosx_11_0_arm64.whl
 quart==0.22.0 --hash=sha256:bb659545f1a8a287a14df9434b9225a3d4738362a3ed170744d0e03bb9447b50  # quart-0.22.0-py3-none-any.whl
 quart-cors==0.8.0 --hash=sha256:62dc811768e2e1704d2b99d5880e3eb26fc776832305a19ea53db66f63837767  # quart_cors-0.8.0-py3-none-any.whl

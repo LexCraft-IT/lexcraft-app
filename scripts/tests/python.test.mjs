@@ -22,9 +22,15 @@ test('the interpreter is pinned by SHA-256 for both platforms, at Python 3.12', 
   }
 });
 
-test('each platform installs exactly the core\'s lock, one hashed wheel per package', () => {
+// Left out of the app: Playwright and the two packages only it needs. The core imports Playwright only when a browser
+// is needed (lexcraft-core #924, G-765), and the app has no browser: there `/export_pdf` answers 503
+// `componente_mancante`. 133 MB less on macOS.
+const LEFT_OUT = new Set(['playwright', 'greenlet', 'pyee']);
+
+test('each platform installs exactly the core\'s lock, but for what the app leaves out, one hashed wheel per package', () => {
   const core = new Map(pins(readFileSync(path.join(root, 'core/services/visualex/requirements-lock.txt'), 'utf8'))
-    .map((line) => line.split('==')).map(([name, version]) => [normal(name), version]));
+    .map((line) => line.split('==')).map(([name, version]) => [normal(name), version])
+    .filter(([name]) => !LEFT_OUT.has(name)));
   for (const triple of Object.keys(ARCHIVES)) {
     const lines = pins(readFileSync(path.join(root, 'scripts/python', `${triple}.txt`), 'utf8'));
     const ours = new Map();
