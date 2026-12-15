@@ -132,6 +132,33 @@ pub enum AccessReason {
     Quiet,
 }
 
+/// The longest path of LexCraft online the page may ask to open (the core's `OPEN_WEB_MAX_LENGTH`).
+const OPEN_WEB_MAX: usize = 512;
+
+/// Whether a path may be joined to LexCraft online's origin and opened (the core's `webPagePath`, checked again here):
+/// one leading `/` (never `//` or `/\`, which a browser reads as another host), printable ASCII with no space or
+/// backslash, at most `OPEN_WEB_MAX` bytes.
+pub fn web_page_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= OPEN_WEB_MAX
+        && bytes[0] == b'/'
+        && !matches!(bytes.get(1), Some(b'/' | b'\\'))
+        && bytes.iter().all(|byte| (0x21..=0x7e).contains(byte) && *byte != b'\\')
+}
+
+/// The path of `LEXCRAFT_OPEN_WEB path=<path>` (the page asked to open a page of LexCraft online, spec
+/// 2026-12-13-search-two-views §3.3), when it is one `web_page_path` allows; None for any other line.
+pub fn parse_open_web(line: &str) -> Option<String> {
+    let path = line.strip_suffix('\r').unwrap_or(line).strip_prefix("LEXCRAFT_OPEN_WEB path=")?;
+    web_page_path(path).then(|| path.to_owned())
+}
+
+/// The address to open: the build's online origin (bare, `https://host`) and the checked path.
+pub fn web_page_url(origin: &str, path: &str) -> Option<String> {
+    web_page_path(path).then(|| format!("{origin}{path}"))
+}
+
 /// The reason of `LEXCRAFT_ACCESS_NEEDED reason=<missing|expired|refused|user|quiet>`, or None for any other line.
 pub fn parse_access_needed(line: &str) -> Option<AccessReason> {
     match line.strip_suffix('\r').unwrap_or(line).strip_prefix("LEXCRAFT_ACCESS_NEEDED reason=")? {
@@ -228,7 +255,8 @@ fn server_command(paths: &Paths) -> Command {
 
 /// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`, its asks for
 /// an access token (`LEXCRAFT_ACCESS_NEEDED`) to `on_needed`, its asks for a file (`LEXCRAFT_PICK`) to `on_pick`, and
-/// its lines about the AI applications' connections (`LEXCRAFT_MCP_*`, read strictly by `mcp::parse_line`) to `on_mcp`;
+/// its lines about the AI applications' connections (`LEXCRAFT_MCP_*`, read strictly by `mcp::parse_line`) to `on_mcp`,
+/// and the lawyer's choices about the sources (`LEXCRAFT_SOURCES_SETTINGS`, `scrapers::parse_settings`) to `on_settings`;
 /// all run on the thread that reads its stdout, so they must not block.
 pub fn start(
     paths: &Paths,
@@ -238,6 +266,8 @@ pub fn start(
     on_needed: impl Fn(AccessReason) + Send + 'static,
     on_pick: impl Fn(crate::pick::Request) + Send + 'static,
     on_mcp: impl Fn(crate::mcp::Event) + Send + 'static,
+    on_open_web: impl Fn(String) + Send + 'static,
+    on_settings: impl Fn(crate::scrapers::Settings) + Send + 'static,
 ) -> Result<Server, StartError> {
     std::fs::create_dir_all(&paths.data)?;
     if let Some(dir) = paths.log.parent() {
@@ -286,6 +316,10 @@ pub fn start(
                 on_pick(request);
             } else if let Some(event) = crate::mcp::parse_line(&line) {
                 on_mcp(event);
+            } else if let Some(path) = parse_open_web(&line) {
+                on_open_web(path);
+            } else if let Some(settings) = crate::scrapers::parse_settings(&line) {
+                on_settings(settings);
             }
         }
     });
@@ -409,6 +443,42 @@ mod tests {
             env_of(&server_command(&test_paths(Some("https://example.org"))), "LEXCRAFT_ONLINE_ORIGIN"),
             Some(Some("https://example.org".to_owned()))
         );
+    }
+
+    #[test]
+    fn reads_only_a_page_of_the_web_to_open() {
+        assert_eq!(parse_open_web("LEXCRAFT_OPEN_WEB path=/forum/community"), Some("/forum/community".to_owned()));
+        assert_eq!(parse_open_web("LEXCRAFT_OPEN_WEB path=/?q=art.%202043#x\r"), Some("/?q=art.%202043#x".to_owned()));
+        assert_eq!(parse_open_web("LEXCRAFT_OPEN_WEB path=/"), Some("/".to_owned()));
+        for line in [
+            "LEXCRAFT_OPEN_WEB",
+            "LEXCRAFT_OPEN_WEB path=",
+            "LEXCRAFT_OPEN_WEB path=forum",
+            "LEXCRAFT_OPEN_WEB path=//evil.example/x",
+            "LEXCRAFT_OPEN_WEB path=/\\evil.example",
+            "LEXCRAFT_OPEN_WEB path=https://evil.example/",
+            "LEXCRAFT_OPEN_WEB path=/a b",
+            "LEXCRAFT_OPEN_WEB path=/città",
+            "LEXCRAFT_OPEN_WEB path=/a\tb",
+            "[lexcraft] LEXCRAFT_OPEN_WEB path=/forum",
+            "LEXCRAFT_OPEN_WEB  path=/forum",
+        ] {
+            assert_eq!(parse_open_web(line), None, "{line:?}");
+        }
+        assert_eq!(parse_open_web(&format!("LEXCRAFT_OPEN_WEB path=/{}", "a".repeat(OPEN_WEB_MAX))), None);
+    }
+
+    #[test]
+    fn opens_only_on_the_build_origin() {
+        assert_eq!(web_page_url("https://app.lexcraft.it", "/forum"), Some("https://app.lexcraft.it/forum".to_owned()));
+        // What would read as another host or user never joins the origin.
+        for path in ["//evil.example", "/\\evil.example", "evil.example", "@evil.example", ""] {
+            assert_eq!(web_page_url("https://app.lexcraft.it", path), None, "{path:?}");
+        }
+        // An encoded double slash is a path, not another host: it stays on the origin.
+        assert_eq!(web_page_url("https://app.lexcraft.it", "/%2F%2Fevil.example"), Some("https://app.lexcraft.it/%2F%2Fevil.example".to_owned()));
+        // A user-info lookalike stays a path on the origin's host.
+        assert_eq!(web_page_url("https://app.lexcraft.it", "/@evil.example"), Some("https://app.lexcraft.it/@evil.example".to_owned()));
     }
 
     #[test]
@@ -564,10 +634,10 @@ mod tests {
         };
         let key = crate::key::new_key().unwrap();
 
-        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| ()).expect("READY");
+        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY");
         assert!(first.port >= PREFERRED_PORT);
         // A second process on the same folder is refused, with the server's own words.
-        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| ()) {
+        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()) {
             Err(StartError::Exited { stderr, .. }) => assert!(stderr.contains("another LexCraft process"), "{stderr}"),
             Err(other) => panic!("unexpected: {other:?}"),
             Ok(_) => panic!("a second server started on the same folder"),
@@ -577,7 +647,7 @@ mod tests {
         assert_eq!(first.stop(), Some(0));
         assert!(t0.elapsed() < STOP_GRACE);
         // The folder opens again, with the same key.
-        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| ()).expect("READY again");
+        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY again");
         drop(again);
         let _ = std::fs::remove_dir_all(&work);
     }

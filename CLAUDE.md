@@ -13,8 +13,10 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
-| `core/`, `mcp/`, `web/` | submodules: lexcraft-core, lexcraft-mcp and lexcraft-web, shallow, at a release tag (core v1.79.0, web v1.79.0, mcp v1.72.0); `scripts/check-pins.mjs` |
+| `core/`, `mcp/`, `web/` | submodules: lexcraft-core, lexcraft-mcp and lexcraft-web, shallow, at a release tag (core v1.81.0, web v1.81.0, mcp v1.73.0); `scripts/check-pins.mjs` |
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
+| `scripts/fetch-python.mjs`, `scripts/python/<triple>.txt` | the scrapers' Python (lexcraft-core's spec 2026-12-12-desktop-self-hosted-sources §2): CPython 3.12 from python-build-standalone and one wheel per package, every SHA-256 pinned, the core's `requirements-lock.txt` exactly (`scripts/tests/python.test.mjs`); the scrapers from the pinned core, into `src-tauri/resources/{python,scrapers}/` |
+| `src-tauri/src/scrapers.rs` | the scrapers' process beside the server: a new secret on its stdin at each start, its port and the secret handed to the server (`scrapers port=… secret=…`, `scrapers=` when gone), the lawyer's choice of where the sources are read (asked at the first start, G-764; menu «Fonti…») |
 | `scripts/build-resources.mjs` | the core's and lexcraft-mcp's `build:local` and the web's build, into `src-tauri/resources/` |
 | `scripts/mcp-flow.mjs` | the AI applications' connection end to end (T145), on the built resources: the script plays the shell and the AI application |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
@@ -29,7 +31,7 @@ lexcraft-mcp at a release tag.
 ```bash
 git submodule update --init                            # core/, mcp/ and web/ at their pins (not recursive)
 npm ci && npm test                                     # the configuration's invariants
-node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/build-resources.mjs
+node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/fetch-python.mjs && node scripts/build-resources.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 npx tauri dev                                          # the window, on this computer
 ```
@@ -61,6 +63,11 @@ npx tauri dev                                          # the window, on this com
   «Collega» again, while the sign-in is open, opens the same authorize address again (the lawyer closed the tab). When
   the token arrives the window comes to the front. A token is written as two lines, `access=<t> expires=<n>` then the same with ` scopes=a,b` (`sources:read` when
   the reply names none): a core that does not read `scopes=` (v1.74.0) keeps the first and drops the second.
+  The page may ask to open a page of LexCraft online in the system browser («Vedi tutta la discussione», Learn's
+  «Apri nel browser»; lexcraft-core's spec `2026-12-13-search-two-views-design` §3.3): the local server writes
+  `LEXCRAFT_OPEN_WEB path=<path>`, and the shell checks the path again (`sidecar::web_page_path`: one leading `/`,
+  printable ASCII, no space or backslash, at most 512 bytes), joins it to the build's origin and opens it; the page
+  never learns the origin, and a build without one opens nothing.
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
@@ -74,9 +81,11 @@ npx tauri dev                                          # the window, on this com
   only its SHA-256 (`mcp-grant=…`); the token stays in memory until `LEXCRAFT_MCP_GRANTED` (or `…_REFUSED`, which
   writes nothing). On GRANTED the token goes to `<data>/mcp/token-<client>` (0600, atomic; the folder 0700, narrowed
   if it already existed) and **nowhere else**: every configuration, command line and text to copy names the file
-  (`LEXCRAFT_MCP_TOKEN_FILE`), never the token. Then `mcpServers.lexcraft` goes into Claude desktop's configuration (a
+  (`LEXCRAFT_MCP_TOKEN_FILE`), never the token. Then `mcpServers.lexcraft-app` («LexCraft (app)», T170; the app's own
+  entry under the old name `lexcraft`, recognised by its token file, is taken out with it) goes into Claude desktop's configuration (a
   copy `.lexcraft-backup` beside it, an atomic write, 0600, a symbolic link never followed, a file that does not parse
-  never touched), or `claude mcp add --scope user lexcraft …` runs (arguments as a list, never through a shell; only
+  never touched), or `claude mcp add --scope user lexcraft-app …` runs (Claude Code's entry under the old name is
+  left: nothing tells the app it is its own; the lawyer removes it with `claude mcp remove --scope user lexcraft`) (arguments as a list, never through a shell; only
   a `claude` that the user or root owns, in a folder neither the group nor everyone can write: `mcp::trusted_executable`),
   or the text to copy is saved as `<data>/mcp/<client>.txt` (0600, no secret in it, deleted at the next launch) and
   shown in the file manager. A failure the lawyer cannot mend by pasting sends `mcp-revoke=<connection>`. Revoking
