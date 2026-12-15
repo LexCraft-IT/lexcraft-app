@@ -52,16 +52,37 @@ test('every action is pinned to a full SHA', () => {
 });
 
 test('the key reaches one step of the sign job alone, which builds nothing, and only publish may write', () => {
-  assert.deepEqual(Object.keys(jobs), ['guard', 'web', 'build', 'sign', 'publish']);
-  assert.equal(count(workflow, /secrets\./g), 2);
+  assert.deepEqual(Object.keys(jobs), ['guard', 'web', 'build', 'apple', 'sign', 'publish']);
+  assert.equal(count(workflow, /secrets\.TAURI_/g), 2);
   assert.equal(count(jobs.sign, /secrets\.TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)? \}\}/g), 2);
   assert.ok(!/secrets: inherit|toJSON\(secrets/.test(workflow));
-  assert.equal(count(workflow, /environment:/g), 1);
+  assert.equal(count(workflow, /environment:/g), 2);
   assert.match(jobs.sign, /\n {4}environment: updater\n/);
   assert.match(jobs.sign, /npm ci --ignore-scripts/);
   assert.ok(!/tauri build|cargo |build-resources/.test(jobs.sign), 'the sign job builds nothing');
   assert.equal(count(workflow, /contents: write/g), 1);
   assert.match(jobs.publish, /\n {4}permissions:\n {6}contents: write\n/);
+});
+
+test('the Apple secrets reach the apple job alone, which builds nothing and installs no package', () => {
+  // Five secrets in the workflow: the updater's two, the Apple job's three.
+  assert.equal(count(workflow, /secrets\./g), 5);
+  assert.equal(count(workflow, /secrets\.APPLE_/g), 3);
+  assert.equal(count(jobs.apple, /secrets\.APPLE_(CERTIFICATE|CERTIFICATE_PASSWORD|API_KEY_P8) \}\}/g), 3);
+  assert.match(jobs.apple, /\n {4}environment: apple\n/);
+  assert.ok(!/tauri build|cargo |build-resources|npm (ci|install)/.test(jobs.apple), 'the apple job builds nothing');
+  assert.match(jobs.apple, /scripts\/macos-notarize\.sh/);
+  assert.match(jobs.apple, /if: always\(\)\n[^\n]*\n[^\n]*\n[^\n]*delete-keychain/);
+});
+
+test('the macOS files reach the release only signed and notarized', () => {
+  // The build's macOS artifact is outside the `release-*` pattern; the apple job publishes release-macOS, and the
+  // sign job waits for it.
+  assert.match(jobs.build, /name: \$\{\{ runner\.os == 'macOS' && 'unsigned-macOS' \|\| 'release-Windows' \}\}/);
+  assert.match(jobs.apple, /name: unsigned-macOS\n/);
+  assert.match(jobs.apple, /name: release-macOS\n/);
+  assert.match(jobs.sign, /needs: \[guard, build, apple\]/);
+  for (const job of [jobs.sign, jobs.publish]) assert.match(job, /pattern: release-\*/);
 });
 
 test('the manifest names each platform\'s archive on this release, from the version only', () => {

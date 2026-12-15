@@ -4,6 +4,8 @@
 // secure timestamp. Tauri signs only Contents/MacOS; Apple's notarization refuses an app with any executable signed
 // ad hoc. Run by `tauri build` as beforeBundleCommand: without APPLE_SIGNING_IDENTITY, or off macOS, it does nothing,
 // and the build stays as it was (ad hoc). An executable gets src-tauri/Entitlements.plist, as the bundled Node does.
+// The release workflow's apple job runs it on an app already built: `node scripts/sign-macos-resources.mjs <folder>`.
+//   node scripts/sign-macos-resources.mjs [<folder>]        (default: src-tauri/resources)
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -28,7 +30,8 @@ const walk = (dir) => {
     else if (entry.isFile()) files.push(file);
   }
 };
-walk(path.join(tauri, 'resources'));
+const root = path.resolve(process.argv[2] ?? path.join(tauri, 'resources'));
+walk(root);
 
 let signed = 0;
 for (const file of files) {
@@ -44,5 +47,5 @@ for (const file of files) {
   execFileSync('codesign', ['--verify', '--strict', file], { stdio: 'inherit' });
   signed += 1;
 }
-if (signed === 0) throw new Error('no Mach-O file under src-tauri/resources: were the resources built?');
-console.log(`[sign-macos-resources] ${signed} files signed with ${identity}`);
+if (signed === 0) throw new Error(`no Mach-O file under ${root}: were the resources built?`);
+console.log(`[sign-macos-resources] ${signed} files under ${root} signed with ${identity}`);
