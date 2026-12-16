@@ -86,8 +86,11 @@ test('the macOS files reach the release only signed and notarized', () => {
   for (const job of [jobs.sign, jobs.publish]) {
     assert.doesNotMatch(job, /pattern:/);
     assert.doesNotMatch(job, /merge-multiple/);
-    assert.match(job, /name: release-macOS\n\s+path: dist\n/);
-    assert.match(job, /name: release-Windows\n\s+path: dist\n/);
+    assert.match(job, /name: release-macOS\n\s+path: artifacts\/macos\n/);
+    assert.match(job, /name: release-Windows\n\s+path: artifacts\/windows\n/);
+    // Only the three expected files reach dist: a Windows file cannot replace a macOS one, nor join the release.
+    assert.match(job, /cp "artifacts\/macos\/LexCraft_\$\{VERSION\}_aarch64\.app\.tar\.gz" "artifacts\/macos\/LexCraft_\$\{VERSION\}_aarch64\.dmg" dist\/\n/);
+    assert.match(job, /cp "artifacts\/windows\/LexCraft_\$\{VERSION\}_x64-setup\.exe" dist\/\n/);
   }
 });
 
