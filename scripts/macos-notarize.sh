@@ -66,7 +66,7 @@ xcrun stapler staple "$image"
 
 # 5. Checks that stop the release: signature, ticket and Gatekeeper's verdict for both, and Node's JIT entitlement.
 codesign --verify --deep --strict "$app"
-codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep -q com.apple.security.cs.allow-jit
+codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep com.apple.security.cs.allow-jit > /dev/null
 xcrun stapler validate "$app"
 xcrun stapler validate "$image"
 spctl --assess --type execute --verbose "$app"
