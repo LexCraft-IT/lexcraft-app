@@ -83,6 +83,36 @@ The guard job then catches mistakes. It refuses unless:
   - on Windows, the NSIS installer itself.
 - No build script, dependency or install script ever runs with the key.
 
+**Apple, the only job with the Apple secrets (§2a).** The build job's macOS files go out as `unsigned-macOS`, outside
+the `release-*` pattern the next jobs read; only this job's `release-macOS` reaches the release.
+
+### 2a. Developer ID and notarization (macOS)
+
+Luca decided on 15 December 2026 to bring signing forward from M5 (G-655): Developer ID Application of his personal
+Apple team (`8PDA788V8U`), so Gatekeeper names «Luca Pileri».
+
+- **The `apple` environment** holds three secrets: `APPLE_CERTIFICATE` (the Developer ID's `.p12`, base64),
+  `APPLE_CERTIFICATE_PASSWORD` and `APPLE_API_KEY_P8` (the App Store Connect API key «LexCraft notarizzazione», role
+  Developer, LexCraft's alone); and three variables: `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY` (the key's ID) and
+  `APPLE_API_ISSUER`. Like `updater`, it admits only tags `v*` and has a required reviewer. Luca pastes them; no
+  session sees them. They are personal to Luca: a team in a company's name would replace all of them.
+- **The job** runs on a fresh macOS runner, builds nothing and installs no package. It imports the certificate into a
+  keychain made for the run and deleted at the end, whatever happened, and writes the key to a file only it can read.
+- **`scripts/macos-notarize.sh`** takes the build job's `.app.tar.gz` and `.dmg`:
+  1. signs the app from the inside out: every Mach-O under `Contents/Resources` (`scripts/sign-macos-resources.mjs`:
+     the scrapers' Python, the native modules), the bundled Node, then the bundle, with hardened runtime, timestamp
+     and `src-tauri/Entitlements.plist` for the executables;
+  2. has Apple notarize it and staples the ticket;
+  3. only then makes the update archive, so automatic updates bring the notarized app;
+  4. puts the stapled app in the build's disk image (its layout kept), then signs, notarizes and staples the image;
+  5. fails unless `codesign --verify --deep --strict`, `stapler validate` and `spctl --assess` pass for both, and
+     Node keeps its JIT entitlement.
+  A missing secret fails the job: a release is never published unsigned for macOS.
+- **The local build** signs the resources too when `APPLE_SIGNING_IDENTITY` is set (`beforeBundleCommand`), so a test
+  build on the owner's Mac can be notarized with the same identity.
+- **The certificate expires on 14 January 2028.** A new one before then: notarized releases keep working after it
+  expires (the timestamp), new ones need a valid certificate.
+
 **Sign, the only job with the key.**
 - It runs on a fresh Ubuntu runner, in the `updater` environment, and builds nothing.
 - The CLI comes from `package-lock.json`, installed with `npm ci --ignore-scripts`. It signs the two archives with
@@ -104,8 +134,9 @@ action. `permissions: contents: read` applies at the top.
 `scripts/tests/updater.test.mjs` holds all of this:
 - the trigger;
 - the pins;
-- the key in the sign job alone;
-- a single `environment:` and a single `contents: write`;
+- the key in the sign job alone, the Apple secrets in the apple job alone;
+- two `environment:` (`apple`, `updater`) and a single `contents: write`;
+- the macOS files reaching the release only from the apple job;
 - the names;
 - the verifier, on a fixture signed with a throwaway key.
 
@@ -137,9 +168,10 @@ The same instructions set the tag ruleset and the `updater` environment with its
   With a leak, an attacker who also controls the release endpoint could ship a signed update. So rotate at once, and
   check the releases published since.
 
-## 5. Known limits of unsigned builds (until Developer ID, Luca's item)
+## 5. Known limits of unsigned builds
 
-- **macOS.**
+- **macOS, until the first release signed with the Developer ID (§2a).** From then on macOS builds are signed and
+  notarized; before that release, check that the keychain still gives the database key to the signed app.
   - Each build is signed ad hoc, so its code identity changes with each update. The keychain may ask again, once,
     whether LexCraft may read its key («Consenti sempre»).
   - Whether macOS's «Gestione app» (App Management) lets an ad-hoc app replace itself in `/Applications` is to be
