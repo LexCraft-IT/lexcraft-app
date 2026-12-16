@@ -76,13 +76,27 @@ test('the Apple secrets reach the apple job alone, which builds nothing and inst
 });
 
 test('the macOS files reach the release only signed and notarized', () => {
-  // The build's macOS artifact is outside the `release-*` pattern; the apple job publishes release-macOS, and the
-  // sign job waits for it.
+  // The build's macOS artifact is not one of the two names the sign and publish jobs read; the apple job publishes
+  // release-macOS, and the sign job waits for it. They read by name, never by a pattern; no other artifact of the run
+  // (the build job ran npm ci with install scripts) can stand in for a signed file.
   assert.match(jobs.build, /name: \$\{\{ runner\.os == 'macOS' && 'unsigned-macOS' \|\| 'release-Windows' \}\}/);
   assert.match(jobs.apple, /name: unsigned-macOS\n/);
   assert.match(jobs.apple, /name: release-macOS\n/);
   assert.match(jobs.sign, /needs: \[guard, build, apple\]/);
-  for (const job of [jobs.sign, jobs.publish]) assert.match(job, /pattern: release-\*/);
+  for (const job of [jobs.sign, jobs.publish]) {
+    assert.doesNotMatch(job, /pattern:/);
+    assert.doesNotMatch(job, /merge-multiple/);
+    assert.match(job, /name: release-macOS\n\s+path: artifacts\/macos\n/);
+    assert.match(job, /name: release-Windows\n\s+path: artifacts\/windows\n/);
+    // Only the three expected files reach dist: a Windows file cannot replace a macOS one, nor join the release.
+    assert.match(job, /cp "artifacts\/macos\/LexCraft_\$\{VERSION\}_aarch64\.app\.tar\.gz" "artifacts\/macos\/LexCraft_\$\{VERSION\}_aarch64\.dmg" dist\/\n/);
+    assert.match(job, /cp "artifacts\/windows\/LexCraft_\$\{VERSION\}_x64-setup\.exe" dist\/\n/);
+  }
+});
+
+test('the apple job forgets the secrets once imported, and writes the certificate only for its owner', () => {
+  assert.match(jobs.apple, /\(umask 077 && printf '%s' "\$APPLE_CERTIFICATE" \| base64 --decode > "\$RUNNER_TEMP\/certificate\.p12"\)/);
+  assert.match(jobs.apple, /unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8\n/);
 });
 
 test('the manifest names each platform\'s archive on this release, from the version only', () => {

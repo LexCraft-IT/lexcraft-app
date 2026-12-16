@@ -83,8 +83,9 @@ The guard job then catches mistakes. It refuses unless:
   - on Windows, the NSIS installer itself.
 - No build script, dependency or install script ever runs with the key.
 
-**Apple, the only job with the Apple secrets (§2a).** The build job's macOS files go out as `unsigned-macOS`, outside
-the `release-*` pattern the next jobs read; only this job's `release-macOS` reaches the release.
+**Apple, the only job with the Apple secrets (§2a).** The build job's macOS files go out as `unsigned-macOS`; only this
+job's `release-macOS` reaches the release. The sign and publish jobs read `release-macOS` and `release-Windows` by name,
+each into a folder of its own, and copy into `dist` only the three files they expect.
 
 ### 2a. Developer ID and notarization (macOS)
 
