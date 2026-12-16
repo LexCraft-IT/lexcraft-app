@@ -17,6 +17,8 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
 | `scripts/fetch-python.mjs`, `scripts/python/<triple>.txt` | the scrapers' Python (lexcraft-core's spec 2026-12-12-desktop-self-hosted-sources §2): CPython 3.12 from python-build-standalone and one wheel per package, every SHA-256 pinned, the core's `requirements-lock.txt` exactly (`scripts/tests/python.test.mjs`); the scrapers from the pinned core, into `src-tauri/resources/{python,scrapers}/` |
 | `src-tauri/src/scrapers.rs` | the scrapers' process beside the server: a new secret on its stdin at each start, its port and the secret handed to the server (`scrapers port=… secret=…`, `scrapers=` when gone), the lawyer's choice of where the sources are read (asked at the first start, G-764; menu «Fonti…») |
+| `scripts/sign-macos-resources.mjs` | `tauri build`'s beforeBundleCommand: with `APPLE_SIGNING_IDENTITY` set (a Developer ID), every Mach-O under `src-tauri/resources/` signed with hardened runtime and timestamp, as notarization requires; without it, nothing |
+| `scripts/macos-notarize.sh` | the release workflow's `apple` job: the built app signed with the Developer ID, notarized and stapled, the update archive and the `.dmg` made again around it (`docs/plans/updater.md` §2a) |
 | `scripts/build-resources.mjs` | the core's and lexcraft-mcp's `build:local` and the web's build, into `src-tauri/resources/` |
 | `scripts/mcp-flow.mjs` | the AI applications' connection end to end (T145), on the built resources: the script plays the shell and the AI application |
 | `docs/plans/m2-shell.md` | the plan of M2 and the shell's contract with lexcraft-core's local server |
@@ -109,6 +111,8 @@ npx tauri dev                                          # the window, on this com
   logged.
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
-- **No client data, no signing material** in the repository. Signing arrives with M5 (G-655).
+- **No client data, no signing material** in the repository. macOS signing and notarization (Developer ID, brought
+  forward from M5 by Luca on 15 December 2026) run in the release workflow's `apple` job, with the secrets of the
+  `apple` environment: `docs/plans/updater.md` §2a.
 - **Git flow** as in lexcraft-core: branch from `develop`, a pull request into `develop`, merged with a merge
   commit at green CI; `main` holds releases.

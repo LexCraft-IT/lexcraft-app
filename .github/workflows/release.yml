@@ -6,7 +6,8 @@ name: Release
 # `v*` only, a required reviewer) and reaches one step of one job, on a fresh runner that builds nothing: the builds run
 # without it, so no build script or dependency ever sees it. Tags `v*` are protected by a ruleset (admins only), because
 # GitHub runs this file as it is at the tagged commit: the guard below catches mistakes, the ruleset and the reviewer
-# keep the key (docs/plans/updater.md §2).
+# keep the key (docs/plans/updater.md §2). The Apple Developer ID and the notarization key are secrets of a second
+# environment, `apple`, and reach one job alone, which builds nothing either (§2a).
 on:
   push:
     tags: ['v*.*.*']
@@ -122,7 +123,7 @@ jobs:
         shell: bash
         run: |
           app=src-tauri/target/release/bundle/macos/LexCraft.app
-          codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep -q com.apple.security.cs.allow-jit
+          codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep com.apple.security.cs.allow-jit > /dev/null
           "$app/Contents/MacOS/node" core/apps/server/scripts/local-flow.mjs
           "$app/Contents/MacOS/node" scripts/mcp-flow.mjs "$app/Contents/Resources"
       # The release's files under the names scripts/updater-manifest.mjs expects (assetNames). On macOS the update
@@ -141,9 +142,75 @@ jobs:
             cp "$bundle/nsis/LexCraft_${VERSION}_x64-setup.exe" dist/
           fi
           ls -la dist
+      # The macOS files are not the release's until the apple job has signed and notarized them: their name is
+      # not one of the two names (release-macOS, release-Windows) the sign and publish jobs read.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ runner.os }}
+          name: ${{ runner.os == 'macOS' && 'unsigned-macOS' || 'release-Windows' }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  apple:
+    # The only job with the Apple secrets (§2a): a fresh macOS runner that builds nothing and installs no package. The
+    # build job's app is signed with the Developer ID from a keychain made for this run, notarized and stapled; the
+    # update archive and the disk image are made again around it, the image notarized too; every check must pass.
+    name: Apple
+    needs: [guard, build]
+    runs-on: macos-latest
+    timeout-minutes: 120
+    environment: apple
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-macOS
+          path: unsigned
+      - name: Sign, notarize and staple
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_ISSUER; do
+            [ -n "${!name}" ] || { echo "$name is missing from the apple environment, and a release is never published unsigned"; exit 1; }
+          done
+          keychain="$RUNNER_TEMP/apple.keychain-db"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          (umask 077 && printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12")
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          (umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH")
+          # The secrets are in the keychain and the key file now: the notarization script does not see them.
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8
+          scripts/macos-notarize.sh "unsigned/LexCraft_${VERSION}_aarch64.app.tar.gz" "unsigned/LexCraft_${VERSION}_aarch64.dmg" dist
+      - name: Forget the keychain and the key
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/apple.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/certificate.p12"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macOS
           path: dist/
           if-no-files-found: error
           retention-days: 7
@@ -153,7 +220,7 @@ jobs:
     # without running any package's scripts, signs the two update archives for the release's version; each signature
     # is then checked against the public key in tauri.conf.json (the CLI only warns on a key that does not match).
     name: Sign
-    needs: [guard, build]
+    needs: [guard, build, apple]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: updater
@@ -167,11 +234,25 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --ignore-scripts
+      # By name, never by a pattern, each into a folder of its own; then only the expected files reach dist. No other
+      # artifact of the run (the build job ran npm ci with install scripts), nor one file of the Windows artifact, can
+      # stand in for a signed macOS file or add one to the release.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
+          name: release-macOS
+          path: artifacts/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-Windows
+          path: artifacts/windows
+      - name: Only the expected files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "artifacts/macos/LexCraft_${VERSION}_aarch64.app.tar.gz" "artifacts/macos/LexCraft_${VERSION}_aarch64.dmg" dist/
+          cp "artifacts/windows/LexCraft_${VERSION}_x64-setup.exe" dist/
+          ls -la dist
       - name: Sign the update archives
         shell: bash
         env:
@@ -210,11 +291,25 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+      # By name, never by a pattern, each into a folder of its own; then only the expected files reach dist. No other
+      # artifact of the run (the build job ran npm ci with install scripts), nor one file of the Windows artifact, can
+      # stand in for a signed macOS file or add one to the release.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
+          name: release-macOS
+          path: artifacts/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-Windows
+          path: artifacts/windows
+      - name: Only the expected files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "artifacts/macos/LexCraft_${VERSION}_aarch64.app.tar.gz" "artifacts/macos/LexCraft_${VERSION}_aarch64.dmg" dist/
+          cp "artifacts/windows/LexCraft_${VERSION}_x64-setup.exe" dist/
+          ls -la dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signatures
@@ -225,11 +320,18 @@ jobs:
           windows="dist/LexCraft_${VERSION}_x64-setup.exe"
           node scripts/verify-update.mjs src-tauri/tauri.conf.json "$VERSION" "$mac" "$windows"
           node scripts/updater-manifest.mjs "$VERSION" "$mac" "$windows" dist/latest.json
+      # The two installers once more, under names without the version: lexcraft.it and app.lexcraft.it link to
+      # releases/latest/download/LexCraft_aarch64.dmg and LexCraft_x64-setup.exe, so no page changes at a release.
+      # The updater reads only the versioned names above.
+      - name: The installers under fixed names, for the download links
+        run: |
+          cp "dist/LexCraft_${VERSION}_aarch64.dmg" dist/LexCraft_aarch64.dmg
+          cp "dist/LexCraft_${VERSION}_x64-setup.exe" dist/LexCraft_x64-setup.exe
       - name: The release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "LexCraft ${VERSION}" \
-            --notes "Build interna, non firmata da Apple né da Microsoft: solo dati di prova. Si aggiorna da sola dalle versioni precedenti." \
+            --notes "Build interna: per macOS firmata e notarizzata da Apple, per Windows non ancora firmata. Solo dati di prova. Si aggiorna da sola dalle versioni precedenti." \
             dist/*
