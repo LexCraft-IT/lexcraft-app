@@ -535,9 +535,13 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
                 let slot = handle.state::<SourcesSlot>();
                 let Some(sources) = slot.0.get() else { return };
                 let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                if let Err(why) = sources.clear_data(stamp) {
-                    eprintln!("[lexcraft] the local sources' data: {why}");
-                    let _ = handle.notification().builder().title("LexCraft").body("I dati delle fonti locali non sono stati rimossi del tutto: riprova più tardi.").show();
+                match sources.clear_data(stamp) {
+                    Ok(()) => {}
+                    Err(scrapers::Cleared::NotOnline) => eprintln!("[lexcraft] the local sources' data: kept, the sources are read on the computer"),
+                    Err(scrapers::Cleared::Partly(why)) => {
+                        eprintln!("[lexcraft] the local sources' data: {why}");
+                        let _ = handle.notification().builder().title("LexCraft").body("Una parte dei dati delle fonti locali è rimasta: sarà tolta al prossimo avvio di LexCraft.").show();
+                    }
                 }
             }
         });
@@ -587,7 +591,10 @@ fn wiped_places(handle: &AppHandle, data: &std::path::Path) -> Vec<wipe::Place> 
 }
 
 fn wiped_folders(handle: &AppHandle, data: &std::path::Path) -> Vec<PathBuf> {
-    wiped_places(handle, data).into_iter().map(|place| place.folder).collect()
+    let mut folders: Vec<PathBuf> = wiped_places(handle, data).into_iter().map(|place| place.folder).collect();
+    // The local sources' data cleared from the page (T201): what stayed of it sits beside the scrapers' own folder.
+    folders.push(data.join("sources"));
+    folders
 }
 
 /// The deletion itself (T201, `wipe.rs`): the manifest of the practices' folder read, the online access revoked at

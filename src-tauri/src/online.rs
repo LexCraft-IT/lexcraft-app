@@ -168,7 +168,7 @@ impl Core {
 
 /// What the lawyer sees and what opens the browser, apart so that the flow can be tested without a window.
 trait Ui: Send + Sync + 'static {
-    /// The confirmation before the browser opens; `asked_by_server` when a search needed the account.
+    /// The confirmation before the browser opens, in the words of what started it (a search, the menu, the glosse).
     fn confirm_sign_in(&self, start: Start) -> bool;
     fn open_browser(&self, url: &str) -> Result<(), String>;
     /// A message the lawyer reads and dismisses.

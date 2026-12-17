@@ -207,6 +207,15 @@ pub trait Host: Send + Sync + 'static {
     fn glosse_turned_on(&self) {}
 }
 
+/// Why the local sources' data were not cleared (T201).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cleared {
+    /// The sources are read on the computer: nothing was touched.
+    NotOnline,
+    /// Some of it stayed; removed again at the next start.
+    Partly(String),
+}
+
 /// Where the sources are read after leaving the account (T201).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Back {
@@ -394,6 +403,8 @@ impl<H: Host> Sources<H> {
             state.settings
         };
         let online = self.host.online();
+        // The offer to connect an account comes after the last question: never two dialogs at once.
+        let mut glosse_on = false;
         for question in questions(settings, all, online) {
             let shown = dialog(question, online);
             for _ in 0..3 {
@@ -405,14 +416,15 @@ impl<H: Host> Sources<H> {
                 }
                 if let Some(line) = label.and_then(|label| line_for(question, &label)) {
                     self.send(line);
-                    if line == "glosse-online=on" {
-                        self.host.glosse_turned_on();
-                    }
+                    glosse_on |= line == "glosse-online=on";
                 }
                 break;
             }
         }
         self.state.lock().unwrap().asking = false;
+        if glosse_on {
+            self.host.glosse_turned_on();
+        }
     }
 
     fn want(self: &Arc<Self>, wanted: bool) {
@@ -454,14 +466,21 @@ impl<H: Host> Sources<H> {
 
     /// The page's «Rimuovi i dati delle fonti locali» (T201): only while the sources are read online, the process stopped
     /// first, then the sources' data folder renamed aside and removed, and made again empty. Never the program.
-    pub fn clear_data(&self, stamp: u64) -> Result<(), String> {
+    pub fn clear_data(self: &Arc<Self>, stamp: u64) -> Result<(), Cleared> {
         let online = self.state.lock().unwrap().settings.is_some_and(|settings| settings.mode == Mode::Online);
         if !online {
-            return Err("the sources are read on the computer".into());
+            return Err(Cleared::NotOnline);
         }
         self.shutdown();
-        crate::wipe::remove_folder(&self.paths.data, &[], stamp)?;
-        std::fs::create_dir_all(&self.paths.data).map_err(|e| format!("making the folder again: {e}"))
+        let removed = crate::wipe::remove_folder(&self.paths.data, &[], stamp);
+        // Made again whatever happened: the scrapers work in it. What could not be removed is swept at the next start.
+        let made = std::fs::create_dir_all(&self.paths.data);
+        // The lawyer went back to the computer meanwhile (leaving the account): the scrapers start again.
+        if self.state.lock().unwrap().settings.is_some_and(|settings| settings.mode == Mode::Local) {
+            self.want(true);
+        }
+        removed.map_err(Cleared::Partly)?;
+        made.map_err(|e| Cleared::Partly(format!("making the folder again: {e}")))
     }
 
     /// Stops the process for good and waits for it (the shell is quitting, or an update replaces the app): it returns
@@ -852,7 +871,7 @@ mod tests {
         std::fs::create_dir_all(data.join("download").join("cache").join("normattiva")).unwrap();
         std::fs::write(data.join("download").join("cache").join("normattiva").join("x"), "[PROVA]").unwrap();
         set_mode(&sources, Mode::Local);
-        assert!(sources.clear_data(5).is_err());
+        assert_eq!(sources.clear_data(5), Err(Cleared::NotOnline));
         assert!(data.join("download").exists());
         set_mode(&sources, Mode::Online);
         sources.clear_data(5).unwrap();
@@ -865,6 +884,9 @@ mod tests {
     #[derive(Default)]
     struct Glossing {
         offered: AtomicU64,
+        /// The questions asked when the offer came: all of them, never one still open.
+        asked: AtomicU64,
+        asked_at_offer: AtomicU64,
     }
 
     impl Host for Arc<Glossing> {
@@ -872,6 +894,7 @@ mod tests {
             None
         }
         fn ask(&self, _dialog: &Dialog) -> Option<String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
             Some("Leggile online".into())
         }
         fn online(&self) -> bool {
@@ -880,6 +903,7 @@ mod tests {
         fn log(&self, _line: &str) {}
         fn glosse_turned_on(&self) {
             self.offered.fetch_add(1, Ordering::SeqCst);
+            self.asked_at_offer.store(self.asked.load(Ordering::SeqCst), Ordering::SeqCst);
         }
     }
 
@@ -894,6 +918,9 @@ mod tests {
         sources.attach(ServerInput::new(captured.clone()));
         sources.choose(true);
         assert_eq!(host.offered.load(Ordering::SeqCst), 1);
+        // After the last question (the counts), never while one is open.
+        assert_eq!(host.asked_at_offer.load(Ordering::SeqCst), host.asked.load(Ordering::SeqCst));
+        assert_eq!(host.asked.load(Ordering::SeqCst), 3);
         assert!(captured.lines().contains(&"glosse-online=on".to_owned()));
     }
 
