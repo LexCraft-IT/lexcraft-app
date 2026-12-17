@@ -558,7 +558,8 @@ fn wipe_computer(handle: &AppHandle, request: wipe::Request, places: &wipe::Plac
     if wipe::trial_reaches_real_things(cfg!(debug_assertions), dev_run().is_some(), service) {
         eprintln!("[lexcraft] wipe: refused in a development run without both LEXCRAFT_DATA_DIR and LEXCRAFT_KEY_SERVICE");
         tell("Prova di sviluppo: servono insieme LEXCRAFT_DATA_DIR e LEXCRAFT_KEY_SERVICE. Nessun dato è stato cancellato.");
-        return;
+        // The server already stopped the folder's writer for the manifest: a restart starts it again.
+        handle.restart();
     }
     // The manifest is in the data folder: read before anything is deleted. Without it nothing is.
     let manifest = match (request.folders, &places.practices, places.folders.first()) {
@@ -567,7 +568,7 @@ fn wipe_computer(handle: &AppHandle, request: wipe::Request, places: &wipe::Plac
             Err(why) => {
                 eprintln!("[lexcraft] wipe: {why}");
                 tell("LexCraft non ha trovato l'elenco dei file delle cartelle delle pratiche: nessun dato è stato cancellato. Riprova da Impostazioni → Dati e privacy, oppure togli la casella «Cancella anche le cartelle delle pratiche».");
-                return;
+                handle.restart();
             }
         },
         _ => None,
@@ -590,7 +591,8 @@ fn wipe_computer(handle: &AppHandle, request: wipe::Request, places: &wipe::Plac
         // The keychain cannot be reached: nothing is deleted, so nothing is left half done.
         wipe::Report { deleted: vec![], remained: vec!["tutti i dati: il portachiavi non risponde".to_owned()], failed: true }
     };
-    if !report.failed {
+    // The window's storage goes with the data and the keys, even when a file of the practices' folder stayed.
+    if report.deleted.iter().any(|what| what == "la chiave nel portachiavi") {
         if let Some(window) = handle.get_webview_window("main") {
             match window.clear_all_browsing_data() {
                 // Queued, not awaited, by the web view: a moment for it before the process ends.
