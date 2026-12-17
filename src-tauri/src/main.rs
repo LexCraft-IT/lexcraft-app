@@ -554,10 +554,10 @@ fn wipe_computer(handle: &AppHandle, request: wipe::Request, places: &wipe::Plac
     let tell = |text: &str| {
         handle.dialog().message(text).title("LexCraft").kind(MessageDialogKind::Warning).blocking_show();
     };
-    // A trial on a folder of its own must never reach the installed app's keys (LEXCRAFT_KEY_SERVICE gives it its own).
-    if wipe::trial_reaches_real_keys(dev_run().is_some(), service) {
-        eprintln!("[lexcraft] wipe: refused in a development run without LEXCRAFT_KEY_SERVICE");
-        tell("Prova di sviluppo senza un portachiavi di prova (LEXCRAFT_KEY_SERVICE): nessun dato cancellato.");
+    // A trial must never reach the installed app's data or keys: LEXCRAFT_DATA_DIR and LEXCRAFT_KEY_SERVICE go together.
+    if wipe::trial_reaches_real_things(cfg!(debug_assertions), dev_run().is_some(), service) {
+        eprintln!("[lexcraft] wipe: refused in a development run without both LEXCRAFT_DATA_DIR and LEXCRAFT_KEY_SERVICE");
+        tell("Prova di sviluppo: servono insieme LEXCRAFT_DATA_DIR e LEXCRAFT_KEY_SERVICE. Nessun dato è stato cancellato.");
         return;
     }
     // The manifest is in the data folder: read before anything is deleted. Without it nothing is.
@@ -566,7 +566,7 @@ fn wipe_computer(handle: &AppHandle, request: wipe::Request, places: &wipe::Plac
             Ok(manifest) => Some(manifest),
             Err(why) => {
                 eprintln!("[lexcraft] wipe: {why}");
-                tell("LexCraft non ha trovato l'elenco dei file delle cartelle delle pratiche: nessun dato è stato cancellato. Riprova da Impostazioni → Dati e privacy.");
+                tell("LexCraft non ha trovato l'elenco dei file delle cartelle delle pratiche: nessun dato è stato cancellato. Riprova da Impostazioni → Dati e privacy, oppure togli la casella «Cancella anche le cartelle delle pratiche».");
                 return;
             }
         },

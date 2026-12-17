@@ -46,8 +46,12 @@ pub fn parse_line(line: &str) -> Option<Request> {
 /// What may be removed from the practices' folder: paths relative to its root, each made of plain names.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Manifest {
+    /// Files LexCraft wrote.
     pub files: Vec<PathBuf>,
+    /// Folders of its own, removed whole.
     pub dirs: Vec<PathBuf>,
+    /// Folders the layout makes (a practice's carries its title): removed when empty, with the empty folders inside.
+    pub empty: Vec<PathBuf>,
 }
 
 /// The manifest the server wrote in the data folder. An error for anything that is not exactly its shape: a path with a
@@ -69,15 +73,16 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
         }
         items.iter().map(|item| item.as_str().and_then(plain_relative).ok_or_else(|| format!("the manifest: an odd path in {key}"))).collect()
     };
-    Ok(Manifest { files: list("files")?, dirs: list("dirs")? })
+    Ok(Manifest { files: list("files")?, dirs: list("dirs")?, empty: list("empty")? })
 }
 
-/// A name of one file or folder: no separator, not `.` or `..`, no control character, nothing a drive could read.
+/// A name of one file or folder: no separator, not `.` or `..`, no control character; on Windows also nothing a drive or
+/// a device could read (`:` and the characters Windows refuses in a name, which are valid names on macOS).
 fn plain_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        && !name.chars().any(|c| c.is_control() || c == '/' || c == '\\' || (cfg!(windows) && matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')))
 }
 
 /// A relative path of plain names joined by `/`.
@@ -89,10 +94,11 @@ fn plain_relative(path: &str) -> Option<PathBuf> {
     parts.iter().all(|part| plain_name(part)).then(|| parts.iter().collect())
 }
 
-/// A development run on a data folder of its own that would still reach the installed app's keychain items: its
-/// keychain service is the real one. Such a run deletes nothing.
-pub fn trial_reaches_real_keys(dev_run: bool, service: &str) -> bool {
-    dev_run && service == crate::key::SERVICE
+/// A development build that would reach the installed app's data or keys: a data folder of its own
+/// (`LEXCRAFT_DATA_DIR`) with the real keychain service, or a keychain service of its own (`LEXCRAFT_KEY_SERVICE`) with the
+/// real data folder. Such a run deletes nothing; a release build reads neither variable.
+pub fn trial_reaches_real_things(debug: bool, dev_run: bool, service: &str) -> bool {
+    debug && dev_run != (service != crate::key::SERVICE)
 }
 
 /// One folder deleted whole, with what it holds in the lawyer's words and the entries left in place.
@@ -170,11 +176,15 @@ pub fn run(places: &Places, request: Request, manifest: Option<&Manifest>, keys:
             return report;
         };
         match remove_listed(root, manifest) {
-            Ok(left) => {
+            Ok(Left { entries, failed }) => {
                 report.deleted.push(FOLDERS.to_owned());
-                if left > 0 {
+                if failed > 0 {
+                    report.failed = true;
+                    report.remained.push(format!("{failed} file o cartelle di LexCraft in {} che non si sono potuti togliere (forse aperti in un altro programma)", root.display()));
+                }
+                if entries > 0 {
                     report.remained.push(format!(
-                        "{left} elementi nella cartella {}: i file che vi hai aggiunto tu e quelli che c'erano prima di LexCraft",
+                        "{entries} elementi nella cartella {}: i file che vi hai aggiunto tu, quelli che c'erano prima di LexCraft o che non si sono potuti togliere",
                         root.display()
                     ));
                 }
@@ -226,11 +236,21 @@ fn no_link_on_the_way(root: &Path, relative: &Path) -> bool {
     true
 }
 
-/// Removes from `root` the files and folders the manifest lists, then the folders left empty, deepest first, then the
-/// root if empty. Returns how many entries the root still holds.
-fn remove_listed(root: &Path, manifest: &Manifest) -> Result<usize, String> {
+/// What stayed in the practices' folder.
+#[derive(Debug, PartialEq, Eq)]
+struct Left {
+    /// Entries the root still holds.
+    entries: usize,
+    /// Listed files and folders that could not be removed (open elsewhere, refused).
+    failed: usize,
+}
+
+/// Removes from `root` the files and folders the manifest lists, then its `empty` folders and the empty folders inside
+/// them, deepest first, then the root if empty. A file that cannot be removed is counted, and the others still go.
+fn remove_listed(root: &Path, manifest: &Manifest) -> Result<Left, String> {
+    let mut failed = 0;
     let mut parents = std::collections::BTreeSet::new();
-    for relative in manifest.files.iter().chain(&manifest.dirs) {
+    for relative in manifest.files.iter().chain(&manifest.dirs).chain(&manifest.empty) {
         let mut parent = relative.parent();
         while let Some(dir) = parent.filter(|dir| dir.components().next().is_some()) {
             parents.insert(dir.to_path_buf());
@@ -242,10 +262,14 @@ fn remove_listed(root: &Path, manifest: &Manifest) -> Result<usize, String> {
             continue;
         }
         let path = root.join(relative);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {} // not a file LexCraft wrote
-            Ok(_) => remove_link_or_file(&path).map_err(|e| format!("a file: {e}"))?,
-            Err(_) => {}
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()), // not a file LexCraft wrote
+            Ok(_) => remove_link_or_file(&path),
+            Err(_) => Ok(()),
+        };
+        if let Err(why) = removed {
+            eprintln!("[lexcraft] wipe: a file of the practices' folder: {why}");
+            failed += 1;
         }
     }
     for relative in &manifest.dirs {
@@ -253,10 +277,21 @@ fn remove_listed(root: &Path, manifest: &Manifest) -> Result<usize, String> {
             continue;
         }
         let path = root.join(relative);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => remove_link_or_file(&path).map_err(|e| format!("a link: {e}"))?,
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path).map_err(|e| format!("a folder: {e}"))?,
-            _ => {}
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => remove_link_or_file(&path),
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
+            _ => Ok(()),
+        };
+        if let Err(why) = removed {
+            eprintln!("[lexcraft] wipe: a folder of the practices' folder: {why}");
+            failed += 1;
+        }
+    }
+    let mut empty: Vec<&PathBuf> = manifest.empty.iter().collect();
+    empty.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for relative in empty {
+        if no_link_on_the_way(root, relative) {
+            prune_empty(&root.join(relative));
         }
     }
     let mut parents: Vec<PathBuf> = parents.into_iter().collect();
@@ -268,15 +303,30 @@ fn remove_listed(root: &Path, manifest: &Manifest) -> Result<usize, String> {
             let _ = std::fs::remove_dir(path); // only when empty
         }
     }
-    let left = match std::fs::read_dir(root) {
+    let entries = match std::fs::read_dir(root) {
         Ok(listing) => listing.count(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Left { entries: 0, failed }),
         Err(error) => return Err(error.to_string()),
     };
-    if left == 0 {
+    if entries == 0 {
         std::fs::remove_dir(root).map_err(|e| e.to_string())?;
     }
-    Ok(left)
+    Ok(Left { entries, failed })
+}
+
+/// Removes `dir` if it is a real folder (never a link) holding only empty folders, deepest first. Whether it went.
+fn prune_empty(dir: &Path) -> bool {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(listing) = std::fs::read_dir(dir) else { return false };
+    let mut all_gone = true;
+    for entry in listing.flatten() {
+        if !prune_empty(&entry.path()) {
+            all_gone = false;
+        }
+    }
+    all_gone && std::fs::remove_dir(dir).is_ok()
 }
 
 fn remove_link_or_file(path: &Path) -> std::io::Result<()> {
@@ -350,7 +400,11 @@ mod tests {
     }
 
     fn manifest(files: &[&str], dirs: &[&str]) -> Manifest {
-        parse_manifest(&serde_json::json!({ "version": 1, "files": files, "dirs": dirs }).to_string()).unwrap()
+        manifest_with(files, dirs, &[])
+    }
+
+    fn manifest_with(files: &[&str], dirs: &[&str], empty: &[&str]) -> Manifest {
+        parse_manifest(&serde_json::json!({ "version": 1, "files": files, "dirs": dirs, "empty": empty }).to_string()).unwrap()
     }
 
     #[test]
@@ -366,18 +420,20 @@ mod tests {
     fn reads_the_manifest_strictly() {
         let read = manifest(&["Pratiche/P-001 [PROVA]/P-001.md", "README.md"], &["_lexcraft/fonti-modificate"]);
         assert_eq!(read.files, [PathBuf::from("Pratiche").join("P-001 [PROVA]").join("P-001.md"), PathBuf::from("README.md")]);
+        // A name valid on macOS (a question mark, a colon) is read there; Windows never makes one.
+        assert_eq!(parse_manifest(r#"{"version":1,"files":["Pratiche/Perché? Rossi: c. Bianchi/P-1.md"],"dirs":[],"empty":[]}"#).is_ok(), !cfg!(windows));
+        assert_eq!(parse_manifest(r#"{"version":1,"files":["C:/x"],"dirs":[],"empty":[]}"#).is_ok(), !cfg!(windows));
         for odd in [
-            r#"{"version":2,"files":[],"dirs":[]}"#,
-            r#"{"version":1,"files":[]}"#,
-            r#"{"version":1,"files":["../fuori"],"dirs":[]}"#,
-            r#"{"version":1,"files":["a/../../b"],"dirs":[]}"#,
-            r#"{"version":1,"files":["/etc/passwd"],"dirs":[]}"#,
-            r#"{"version":1,"files":["a//b"],"dirs":[]}"#,
-            r#"{"version":1,"files":["a\\b"],"dirs":[]}"#,
-            r#"{"version":1,"files":["C:/x"],"dirs":[]}"#,
-            r#"{"version":1,"files":["."],"dirs":[]}"#,
-            r#"{"version":1,"files":[""],"dirs":[]}"#,
-            r#"{"version":1,"files":[1],"dirs":[]}"#,
+            r#"{"version":2,"files":[],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":[],"dirs":[]}"#,
+            r#"{"version":1,"files":["../fuori"],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":["a/../../b"],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":["/etc/passwd"],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":["a//b"],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":["a\\b"],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":["."],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":[""],"dirs":[],"empty":[]}"#,
+            r#"{"version":1,"files":[1],"dirs":[],"empty":[]}"#,
             "non json",
         ] {
             assert!(parse_manifest(odd).is_err(), "{odd}");
@@ -386,9 +442,14 @@ mod tests {
 
     #[test]
     fn a_trial_with_the_real_keychain_service_deletes_nothing() {
-        assert!(trial_reaches_real_keys(true, "it.lexcraft.app"));
-        assert!(!trial_reaches_real_keys(true, "it.lexcraft.app.test-x"));
-        assert!(!trial_reaches_real_keys(false, "it.lexcraft.app"));
+        // A data folder of its own with the real keys, or keys of its own with the real data: refused.
+        assert!(trial_reaches_real_things(true, true, "it.lexcraft.app"));
+        assert!(trial_reaches_real_things(true, false, "it.lexcraft.app.test-x"));
+        // Both its own, or both the real ones (an ordinary development launch of the app): allowed.
+        assert!(!trial_reaches_real_things(true, true, "it.lexcraft.app.test-x"));
+        assert!(!trial_reaches_real_things(true, false, "it.lexcraft.app"));
+        // A release build reads neither variable.
+        assert!(!trial_reaches_real_things(false, true, "it.lexcraft.app"));
     }
 
     /// A [PROVA] profile: a data folder, a config folder, logs, and a practices' folder that already held the lawyer's
@@ -409,6 +470,12 @@ mod tests {
         // LexCraft's.
         write(&practices.join("Pratiche").join("P-001 [PROVA]").join("P-001.md"), "[PROVA]");
         write(&practices.join("Pratiche").join("P-001 [PROVA]").join("Eventi").join("E-0001.md"), "[PROVA]");
+        // The folders the layout makes, empty: a practice's carries its title.
+        for sub in ["Compiti", "Note", "Fonti"] {
+            fs::create_dir_all(practices.join("Pratiche").join("P-002 Rossi [PROVA]").join(sub)).unwrap();
+        }
+        fs::create_dir_all(practices.join("Note ancorate")).unwrap();
+        fs::create_dir_all(practices.join("_lexcraft").join("schema")).unwrap();
         write(&practices.join("_lexcraft").join("conflitti.md"), "[PROVA]");
         write(&practices.join("_lexcraft").join("fonti-modificate").join("copia.md"), "[PROVA]");
         write(&practices.join("README.md"), "guida di LexCraft");
@@ -416,9 +483,10 @@ mod tests {
         write(&practices.join("Pratiche").join("Archivio 2019").join("Bianchi.docx"), "[PROVA] dell'avvocato");
         write(&practices.join("Pratiche").join("P-001 [PROVA]").join("mio appunto.txt"), "[PROVA] dell'avvocato");
         write(&practices.join("_lexcraft").join("preesistenti").join("README.md"), "il mio README di prima");
-        let manifest = manifest(
+        let manifest = manifest_with(
             &["Pratiche/P-001 [PROVA]/P-001.md", "Pratiche/P-001 [PROVA]/Eventi/E-0001.md", "_lexcraft/conflitti.md", "README.md"],
-            &["_lexcraft/fonti-modificate", "_lexcraft/versioni-sostituite"],
+            &["_lexcraft/rimossi", "_lexcraft/fonti-modificate", "_lexcraft/versioni-sostituite"],
+            &["_lexcraft", "_lexcraft/schema", "Scadenzario", "Pratiche", "Note ancorate", "Pratiche/P-001 [PROVA]", "Pratiche/P-001 [PROVA]/Compiti", "Pratiche/P-002 Rossi [PROVA]", "Pratiche/P-002 Rossi [PROVA]/Compiti"],
         );
         let places = Places {
             folders: vec![
@@ -469,7 +537,7 @@ mod tests {
         let report = run(&places, FOLDERS_ON, Some(&manifest), &keys, 7);
         assert!(!report.failed, "{report:?}");
         let root = places.practices.as_ref().unwrap();
-        for gone in ["Pratiche/P-001 [PROVA]/P-001.md", "Pratiche/P-001 [PROVA]/Eventi", "_lexcraft/conflitti.md", "_lexcraft/fonti-modificate", "README.md"] {
+        for gone in ["Pratiche/P-001 [PROVA]/P-001.md", "Pratiche/P-001 [PROVA]/Eventi", "Pratiche/P-002 Rossi [PROVA]", "Note ancorate", "_lexcraft/schema", "_lexcraft/conflitti.md", "_lexcraft/fonti-modificate", "README.md"] {
             assert!(fs::symlink_metadata(root.join(gone)).is_err(), "{gone}");
         }
         assert_eq!(fs::read_to_string(root.join("Pratiche").join("Archivio 2019").join("Bianchi.docx")).unwrap(), "[PROVA] dell'avvocato");
@@ -567,6 +635,26 @@ mod tests {
         assert!(places.practices.as_ref().unwrap().join("README.md").exists());
         assert!(config.join("practice-folder.json").exists());
         assert!(message(&report).unwrap().contains("Rimasti: le impostazioni; i registri;"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_removed_is_counted_and_the_others_still_go() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp("stuck");
+        let root = base.join("root");
+        write(&root.join("Pratiche").join("P-001").join("P-001.md"), "[PROVA]");
+        write(&root.join("Pratiche").join("P-002").join("P-002.md"), "[PROVA]");
+        let stuck = root.join("Pratiche").join("P-001");
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o555)).unwrap();
+        let places = Places { folders: vec![], practices: Some(root.clone()) };
+        let report = run(&places, FOLDERS_ON, Some(&manifest(&["Pratiche/P-001/P-001.md", "Pratiche/P-002/P-002.md"], &[])), &[], 7);
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(report.failed);
+        assert!(report.remained[0].starts_with("1 file o cartelle di LexCraft"), "{report:?}");
+        assert!(stuck.join("P-001.md").exists());
+        assert!(!root.join("Pratiche").join("P-002").exists());
         fs::remove_dir_all(base).unwrap();
     }
 
