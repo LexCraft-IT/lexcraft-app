@@ -169,7 +169,7 @@ impl Core {
 /// What the lawyer sees and what opens the browser, apart so that the flow can be tested without a window.
 trait Ui: Send + Sync + 'static {
     /// The confirmation before the browser opens; `asked_by_server` when a search needed the account.
-    fn confirm_sign_in(&self, asked_by_server: bool) -> bool;
+    fn confirm_sign_in(&self, start: Start) -> bool;
     fn open_browser(&self, url: &str) -> Result<(), String>;
     /// A message the lawyer reads and dismisses.
     fn tell(&self, message: &str);
@@ -180,11 +180,13 @@ trait Ui: Send + Sync + 'static {
 const TITLE: &str = "Accedi a LexCraft online";
 
 /// The words of the confirmation: that the browser opens, and what leaves the computer and what never does.
-fn confirmation_text(asked_by_server: bool) -> String {
-    let why = if asked_by_server {
-        "Per cercare le norme e le sentenze serve l'accesso al tuo account LexCraft online."
-    } else {
-        "Per cercare le norme e le sentenze LexCraft usa il tuo account LexCraft online."
+fn confirmation_text(start: Start) -> String {
+    let why = match start {
+        Start::Server => "Per cercare le norme e le sentenze serve l'accesso al tuo account LexCraft online.",
+        Start::Glosse => {
+            "Per leggere le glosse della comunità collega il tuo account LexCraft online. Le tue pratiche restano su questo computer."
+        }
+        _ => "Per cercare le norme e le sentenze LexCraft usa il tuo account LexCraft online.",
     };
     format!(
         "{why}\n\nSi aprirà il browser per l'accesso a LexCraft.\n\n\
@@ -206,13 +208,14 @@ fn failure_message(error: &FlowError) -> Option<&'static str> {
 struct WindowUi(tauri::AppHandle);
 
 impl Ui for WindowUi {
-    fn confirm_sign_in(&self, asked_by_server: bool) -> bool {
+    fn confirm_sign_in(&self, start: Start) -> bool {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+        let (yes, no) = if start == Start::Glosse { ("Collega ora", "Più tardi") } else { ("Apri il browser", "Annulla") };
         self.0
             .dialog()
-            .message(confirmation_text(asked_by_server))
+            .message(confirmation_text(start))
             .title(TITLE)
-            .buttons(MessageDialogButtons::OkCancelCustom("Apri il browser".into(), "Annulla".into()))
+            .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
             .blocking_show()
     }
 
@@ -241,6 +244,8 @@ enum Start {
     /// The lawyer pressed «Collega» in the page, which has already said what leaves the computer (`reason=user`): the
     /// browser opens at once.
     User,
+    /// The first start, right after «Leggile online» with no account connected (T201): the offer, in the glosse' words.
+    Glosse,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -256,6 +261,8 @@ enum Event {
     SignIn,
     /// The menu: «Esci da LexCraft online».
     SignOut,
+    /// The first start's «Leggile online» (T201): a sign-in offered, if no account is connected.
+    Offer,
     /// «Cancella i dati di questo computer» (T201): the refresh token revoked at LexCraft, nothing forgotten here (the
     /// keychain item goes with the deletion's own step); answered when done.
     Revoke(Sender<()>),
@@ -301,6 +308,11 @@ impl Online {
 
     pub fn sign_out(&self) {
         let _ = self.events.send(Event::SignOut);
+    }
+
+    /// After the first start's «Leggile online»: with no account connected, the offer to connect one (T201).
+    pub fn offer_sign_in(&self) {
+        let _ = self.events.send(Event::Offer);
     }
 
     /// The refresh token revoked at LexCraft, waiting at most `wait` (T201). A failure is logged: the token is deleted
@@ -390,6 +402,13 @@ impl Worker {
                 self.spawn_sign_in(Start::Menu);
             }
             Event::SignOut => self.sign_out(),
+            Event::Offer => {
+                // Only with no account at all: one already connected needs nothing, and is told nothing.
+                if !self.holds_valid_access() && self.current_refresh().is_none() {
+                    self.last_prompt = Some(Instant::now());
+                    self.spawn_sign_in(Start::Glosse);
+                }
+            }
             Event::Revoke(done) => {
                 self.revoke_remote();
                 let _ = done.send(());
@@ -663,7 +682,7 @@ fn run_sign_in(
     cancelled: &dyn Fn() -> bool,
     open_url: &Mutex<Option<String>>,
 ) -> Result<Signed, FlowError> {
-    if start != Start::User && !ui.confirm_sign_in(start == Start::Server) {
+    if start != Start::User && !ui.confirm_sign_in(start) {
         return Err(FlowError::Cancelled);
     }
     let endpoints = core.endpoints().map_err(FlowError::Failed)?;
@@ -718,12 +737,15 @@ mod tests {
 
     #[test]
     fn the_confirmation_says_what_leaves_the_computer() {
-        for asked in [false, true] {
-            let text = confirmation_text(asked);
+        for start in [Start::Menu, Start::Server, Start::Glosse] {
+            let text = confirmation_text(start);
             assert!(text.contains("Le parole che cerchi escono dal computer verso LexCraft, come sul web; i dati delle pratiche non escono mai."));
             assert!(text.contains("browser"));
         }
-        assert!(confirmation_text(true).contains("serve l'accesso"));
+        assert!(confirmation_text(Start::Server).contains("serve l'accesso"));
+        // T201: the first start's offer says what it is for, and that the practices stay.
+        let glosse = confirmation_text(Start::Glosse);
+        assert!(glosse.contains("glosse della comunità") && glosse.contains("Le tue pratiche restano su questo computer."));
     }
 
     #[test]
@@ -774,7 +796,7 @@ mod tests {
         agree: bool,
     }
     impl Ui for FakeUi {
-        fn confirm_sign_in(&self, _: bool) -> bool {
+        fn confirm_sign_in(&self, _: Start) -> bool {
             self.confirmed.fetch_add(1, Ordering::SeqCst);
             self.agree
         }
@@ -1031,6 +1053,21 @@ mod tests {
         wait_until("the sign-in to end", || !rig.worker.signing_in.load(Ordering::SeqCst));
         rig.worker.handle(Event::SignIn);
         wait_until("the second confirmation", || rig.ui.confirmed.load(Ordering::SeqCst) == 2);
+    }
+
+    // T201: after the first start's «Leggile online», a sign-in is offered only to an app with no account.
+    #[test]
+    fn the_glosse_offer_asks_only_an_app_with_no_account() {
+        let mut rig = Rig::new(vec![], None, false);
+        rig.worker.handle(Event::Offer);
+        wait_until("the offer", || rig.ui.confirmed.load(Ordering::SeqCst) == 1);
+        wait_until("the offer to end", || !rig.worker.signing_in.load(Ordering::SeqCst));
+
+        let mut kept = Rig::new(vec![], Some("OLD"), false);
+        kept.worker.handle(Event::Offer);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(kept.ui.confirmed.load(Ordering::SeqCst), 0, "an account already connected is asked nothing");
+        assert!(kept.ui.said.lock().unwrap().is_empty(), "and told nothing");
     }
 
     #[test]

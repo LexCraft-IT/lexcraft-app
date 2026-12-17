@@ -12,6 +12,7 @@ mod online;
 mod pick;
 mod scrapers;
 mod sidecar;
+mod account;
 mod updater;
 mod wipe;
 mod window;
@@ -181,6 +182,29 @@ impl scrapers::Host for TauriSources {
     fn log(&self, line: &str) {
         eprintln!("[lexcraft] {line}");
     }
+
+    /// The first start's «Leggile online» (T201): with no account connected, the offer to connect one.
+    fn glosse_turned_on(&self) {
+        if let Some(online) = self.handle.state::<OnlineSlot>().0.get() {
+            online.offer_sign_in();
+        }
+    }
+}
+
+/// «Esci da LexCraft online», from the app's menu or the page's (T201): the account only, never the local profile. The
+/// sources read online go back to the computer when this build carries them; either way the lawyer is told.
+fn sign_out_online(handle: &AppHandle) {
+    let online_slot = handle.state::<OnlineSlot>();
+    let Some(online) = online_slot.0.get() else { return };
+    online.sign_out();
+    let sources_slot = handle.state::<SourcesSlot>();
+    let back = sources_slot.0.get().map(|sources| sources.back_to_computer());
+    let said = match back {
+        Some(scrapers::Back::Computer) => "Le fonti si leggono di nuovo su questo computer.",
+        Some(scrapers::Back::NoLocal) => "Questa copia di LexCraft non ha le fonti sul computer: le ricerche chiederanno di collegare di nuovo l'account.",
+        _ => return,
+    };
+    let _ = handle.notification().builder().title("LexCraft").body(said).show();
 }
 
 pub(crate) fn show_window(handle: &AppHandle) {
@@ -279,11 +303,7 @@ fn setup_menu(handle: &AppHandle) {
                 online.sign_in();
             }
         }
-        SIGN_OUT_MENU_ID => {
-            if let Some(online) = app.state::<OnlineSlot>().0.get() {
-                online.sign_out();
-            }
-        }
+        SIGN_OUT_MENU_ID => sign_out_online(app),
         // The question blocks: off the main thread. The server keeps the answer and says it back; only then does the
         // scrapers' process start or stop.
         SOURCES_MENU_ID => {
@@ -499,7 +519,30 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         let handle = wiping.clone();
         std::thread::spawn(move || wipe_computer(&handle, request, &places, &service, online.as_ref()));
     };
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings, on_wipe) {
+    // The page's part in connecting an account (T201): each line is the lawyer's click, handled off the reading thread.
+    let accounting = handle.clone();
+    let on_account = move |line: account::Line| {
+        let handle = accounting.clone();
+        std::thread::spawn(move || match line {
+            account::Line::SignOut => sign_out_online(&handle),
+            account::Line::ChooseSources => {
+                let slot = handle.state::<SourcesSlot>();
+                if let Some(sources) = slot.0.get() {
+                    sources.choose(true);
+                }
+            }
+            account::Line::ClearSources => {
+                let slot = handle.state::<SourcesSlot>();
+                let Some(sources) = slot.0.get() else { return };
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                if let Err(why) = sources.clear_data(stamp) {
+                    eprintln!("[lexcraft] the local sources' data: {why}");
+                    let _ = handle.notification().builder().title("LexCraft").body("I dati delle fonti locali non sono stati rimossi del tutto: riprova più tardi.").show();
+                }
+            }
+        });
+    };
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings, on_wipe, on_account) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())

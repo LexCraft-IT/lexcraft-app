@@ -77,6 +77,11 @@ npx tauri dev                                          # the window, on this com
   start; WebView2's `EBWebView` spared on Windows), the keychain items, then, if asked, only what the manifest lists
   in the practices' folder (its files, its own folders, and the layout's folders when empty), never through a link. A
   development build deletes nothing unless `LEXCRAFT_DATA_DIR` and `LEXCRAFT_KEY_SERVICE` are set together, or neither.
+  Connecting an account (T201, lexcraft-core's spec `2026-12-17-desktop-connect-online-account-design`): the server
+  writes `LEXCRAFT_SIGN_OUT` (the account only; sources read online go back to the computer when the build carries
+  them), `LEXCRAFT_SOURCES_CHOOSE` («Fonti e dati…») and `LEXCRAFT_SOURCES_CLEAR` (the scrapers stopped, their data folder
+  removed; never the program) (`account::parse_line`). After the first start's «Leggile online», an app with no account
+  is offered to connect one.
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
