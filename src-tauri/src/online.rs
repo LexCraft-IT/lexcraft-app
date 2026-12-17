@@ -256,6 +256,9 @@ enum Event {
     SignIn,
     /// The menu: «Esci da LexCraft online».
     SignOut,
+    /// «Cancella i dati di questo computer» (T201): the refresh token revoked at LexCraft, nothing forgotten here (the
+    /// keychain item goes with the deletion's own step); answered when done.
+    Revoke(Sender<()>),
     /// A sign-in ended with tokens, started at the epoch given, with the browser still waiting for its answer (it is
     /// told «Fatto» only once the tokens are kept here, or «Accesso non riuscito» if they were not).
     Granted(Tokens, u64, Option<Pending>),
@@ -298,6 +301,15 @@ impl Online {
 
     pub fn sign_out(&self) {
         let _ = self.events.send(Event::SignOut);
+    }
+
+    /// The refresh token revoked at LexCraft, waiting at most `wait` (T201). A failure is logged: the token is deleted
+    /// from the keychain all the same, and dies at its expiry.
+    pub fn revoke(&self, wait: std::time::Duration) {
+        let (done, answer) = mpsc::channel();
+        if self.events.send(Event::Revoke(done)).is_ok() && answer.recv_timeout(wait).is_err() {
+            eprintln!("[lexcraft] online: the revocation did not answer in time");
+        }
     }
 }
 
@@ -378,6 +390,10 @@ impl Worker {
                 self.spawn_sign_in(Start::Menu);
             }
             Event::SignOut => self.sign_out(),
+            Event::Revoke(done) => {
+                self.revoke_remote();
+                let _ = done.send(());
+            }
             Event::Granted(tokens, epoch, browser) => self.granted(tokens, epoch, browser),
         }
     }
@@ -602,10 +618,8 @@ impl Worker {
         self.ui.bring_to_front();
     }
 
-    fn sign_out(&mut self) {
-        // A sign-in still waiting for its browser ends here, and the grant it might still make is given back.
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.last_prompt = Some(Instant::now());
+    /// The refresh token, if any, revoked at LexCraft; a failure is logged (the token is forgotten here all the same).
+    fn revoke_remote(&self) {
         if let Some(refresh) = self.current_refresh() {
             let revoked = self.core.endpoints().and_then(|endpoints| {
                 let client_id = self.core.stored_client_id().ok_or("no registration")?;
@@ -615,6 +629,13 @@ impl Worker {
                 eprintln!("[lexcraft] online: the refresh token was not revoked (forgotten here all the same): {why}");
             }
         }
+    }
+
+    fn sign_out(&mut self) {
+        // A sign-in still waiting for its browser ends here, and the grant it might still make is given back.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.last_prompt = Some(Instant::now());
+        self.revoke_remote();
         let message = match self.forget_grant() {
             Ok(()) => "Hai effettuato l'uscita da LexCraft online.".to_owned(),
             Err(why) => {
