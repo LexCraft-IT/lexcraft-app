@@ -1,86 +1,75 @@
 //! «Cancella i dati di questo computer» (T201; lexcraft-core's spec `2026-12-17-desktop-wipe-local-data-design`).
 //!
-//! The page asks the local server, which checks the request and writes one line,
-//! `LEXCRAFT_WIPE folders=<0|1> entries=<names> keep=<paths>`. The shell then stops the server and deletes, in this order,
-//! stopping at the first step that fails, so that a failure never leaves a mixed state:
+//! The page asks the local server, which checks the request, writes `wipe-manifest.json` in the data folder when the
+//! practices' folder goes too, and writes one line, `LEXCRAFT_WIPE folders=<0|1>`. The shell then reads the manifest,
+//! stops the server and deletes, in this order, stopping at the first step that fails, so that a failure never leaves a
+//! mixed state:
 //!
-//! 1. **data**: the data folder (the database, the practices' and Work's files, the backups, the sources, the MCP tokens),
-//!    the config folder and the logs. Each is first renamed beside itself (`<name>.cancellazione-<time>`, one atomic
-//!    step: from then on the app never reads it), then removed; a renamed folder that could not be removed is removed
-//!    again at the next start (`sweep_leftovers`);
+//! 1. **data**: the data folder (the database, the practices' and Work's files, the backups, the sources, the MCP
+//!    tokens), the config folder and the logs. Each is first renamed beside itself (`<name>.cancellazione-<time>`, one
+//!    atomic step: from then on the app never reads it), then removed; a folder left by a deletion is removed again at
+//!    the next start (`sweep_leftovers`). An entry the running window holds open (WebView2's `EBWebView` on Windows)
+//!    stays where it is: the folder's other entries are moved aside instead;
 //! 2. **keys**: the saved access to LexCraft online and the database key, from the keychain;
-//! 3. **folder**, only when asked: at the practices' folder's root, only the entries the server named, except the `keep`
-//!    paths (the lawyer's own files the writer set aside). The root itself only if it is then empty.
+//! 3. **folder**, only when asked: in the practices' folder, only what the manifest lists, the files LexCraft wrote and
+//!    the folders of its copies, never through a link; then the folders left empty, and the root if it is empty too.
 //!
-//! Then the window's storage is cleared and the app starts again, as at its first launch. On a failure the lawyer is told
-//! what was deleted and what remained.
+//! Then the window's storage is cleared and the app starts again, as at its first launch. The lawyer is told what was
+//! deleted and what remained, when anything did.
 
 use std::path::{Component, Path, PathBuf};
 
 const PREFIX: &str = "LEXCRAFT_WIPE ";
 /// The suffix of a folder renamed for deletion.
 const LEFTOVER: &str = ".cancellazione-";
-/// At most so many names in a list, each at most so many bytes.
-const MAX_ITEMS: usize = 32;
-const MAX_ITEM: usize = 255;
+/// The manifest's name in the data folder (lexcraft-core's `WIPE_MANIFEST_FILE`).
+pub const MANIFEST_FILE: &str = "wipe-manifest.json";
+/// At most so many paths in a manifest, each at most so many bytes.
+const MAX_PATHS: usize = 1_000_000;
+const MAX_PATH: usize = 4096;
 
-/// What the server asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the server asked: «Cancella anche le cartelle delle pratiche» or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
-    /// «Cancella anche le cartelle delle pratiche».
     pub folders: bool,
-    /// Names at the practices' folder's root.
-    pub entries: Vec<String>,
-    /// Paths below the entries that stay, relative to the root.
-    pub keep: Vec<PathBuf>,
 }
 
-/// The request of `LEXCRAFT_WIPE folders=<0|1> entries=<names> keep=<paths>`, or None for any other line, or one that
-/// names anything but plain names (`entries`) and plain relative paths (`keep`).
+/// The request of `LEXCRAFT_WIPE folders=<0|1>`, or None for any other line.
 pub fn parse_line(line: &str) -> Option<Request> {
-    let rest = line.strip_suffix('\r').unwrap_or(line).strip_prefix(PREFIX)?;
-    let mut fields = rest.split(' ');
-    let folders = match fields.next()? {
-        "folders=0" => false,
-        "folders=1" => true,
-        _ => return None,
-    };
-    let entries = decode_list(fields.next()?.strip_prefix("entries=")?)?;
-    let keep = decode_list(fields.next()?.strip_prefix("keep=")?)?;
-    if fields.next().is_some() || !entries.iter().all(|name| plain_name(name)) {
-        return None;
+    match line.strip_suffix('\r').unwrap_or(line).strip_prefix(PREFIX)? {
+        "folders=0" => Some(Request { folders: false }),
+        "folders=1" => Some(Request { folders: true }),
+        _ => None,
     }
-    let keep = keep.iter().map(|path| plain_relative(path)).collect::<Option<Vec<_>>>()?;
-    Some(Request { folders, entries, keep })
 }
 
-fn decode_list(text: &str) -> Option<Vec<String>> {
-    if text.is_empty() {
-        return Some(Vec::new());
-    }
-    let items = text.split(',').map(percent_decode).collect::<Option<Vec<_>>>()?;
-    (items.len() <= MAX_ITEMS && items.iter().all(|item| !item.is_empty() && item.len() <= MAX_ITEM)).then_some(items)
+/// What may be removed from the practices' folder: paths relative to its root, each made of plain names.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
 }
 
-fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 3;
-            }
-            byte if byte.is_ascii_graphic() && byte != b',' => {
-                out.push(byte);
-                i += 1;
-            }
-            _ => return None,
+/// The manifest the server wrote in the data folder. An error for anything that is not exactly its shape: a path with a
+/// separator of its own, `.`, `..`, a drive, a control character, or more than `MAX_PATHS` of them.
+pub fn read_manifest(data: &Path) -> Result<Manifest, String> {
+    let text = std::fs::read_to_string(data.join(MANIFEST_FILE)).map_err(|e| format!("the manifest: {e}"))?;
+    parse_manifest(&text)
+}
+
+fn parse_manifest(text: &str) -> Result<Manifest, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the manifest: {e}"))?;
+    if value["version"] != 1 {
+        return Err("the manifest: not version 1".into());
+    }
+    let list = |key: &str| -> Result<Vec<PathBuf>, String> {
+        let items = value[key].as_array().ok_or_else(|| format!("the manifest: no {key}"))?;
+        if items.len() > MAX_PATHS {
+            return Err(format!("the manifest: too many {key}"));
         }
-    }
-    String::from_utf8(out).ok()
+        items.iter().map(|item| item.as_str().and_then(plain_relative).ok_or_else(|| format!("the manifest: an odd path in {key}"))).collect()
+    };
+    Ok(Manifest { files: list("files")?, dirs: list("dirs")? })
 }
 
 /// A name of one file or folder: no separator, not `.` or `..`, no control character, nothing a drive could read.
@@ -93,14 +82,31 @@ fn plain_name(name: &str) -> bool {
 
 /// A relative path of plain names joined by `/`.
 fn plain_relative(path: &str) -> Option<PathBuf> {
+    if path.len() > MAX_PATH {
+        return None;
+    }
     let parts: Vec<&str> = path.split('/').collect();
     parts.iter().all(|part| plain_name(part)).then(|| parts.iter().collect())
 }
 
+/// A development run on a data folder of its own that would still reach the installed app's keychain items: its
+/// keychain service is the real one. Such a run deletes nothing.
+pub fn trial_reaches_real_keys(dev_run: bool, service: &str) -> bool {
+    dev_run && service == crate::key::SERVICE
+}
+
+/// One folder deleted whole, with what it holds in the lawyer's words and the entries left in place.
+#[derive(Clone)]
+pub struct Place {
+    pub what: &'static str,
+    pub folder: PathBuf,
+    /// Entries the running window holds open (WebView2's `EBWebView`): left where they are.
+    pub spare: Vec<&'static str>,
+}
+
 /// Where this computer's data is, as the app that runs uses it.
 pub struct Places {
-    /// The folders deleted whole, with what they hold in the lawyer's words.
-    pub folders: Vec<(&'static str, PathBuf)>,
+    pub folders: Vec<Place>,
     /// The practices' folder, if one is configured.
     pub practices: Option<PathBuf>,
 }
@@ -120,22 +126,26 @@ pub struct Report {
     pub failed: bool,
 }
 
-/// The three steps, in order, stopping at the first that fails. `stamp` names the renamed folders.
-pub fn run(places: &Places, request: &Request, keys: &[Key], stamp: u64) -> Report {
+const FOLDERS: &str = "le cartelle delle pratiche scritte da LexCraft";
+
+/// The three steps, in order, stopping at the first that fails. `manifest`: what goes from the practices' folder, read
+/// before anything is deleted (it is in the data folder). `stamp` names the renamed folders.
+pub fn run(places: &Places, request: Request, manifest: Option<&Manifest>, keys: &[Key], stamp: u64) -> Report {
     let mut report = Report::default();
+    let folder_asked = request.folders && places.practices.is_some();
     // 1. The data.
-    for (index, (what, folder)) in places.folders.iter().enumerate() {
-        if let Err(why) = remove_folder(folder, stamp) {
-            eprintln!("[lexcraft] wipe: {what}: {why}");
+    for (index, place) in places.folders.iter().enumerate() {
+        if let Err(why) = remove_folder(&place.folder, &place.spare, stamp) {
+            eprintln!("[lexcraft] wipe: {}: {why}", place.what);
             report.failed = true;
-            report.remained.extend(places.folders[index..].iter().map(|(what, _)| (*what).to_owned()));
+            report.remained.extend(places.folders[index..].iter().map(|place| place.what.to_owned()));
             report.remained.extend(keys.iter().map(|key| key.what.to_owned()));
-            if request.folders && places.practices.is_some() {
-                report.remained.push("le cartelle delle pratiche".to_owned());
+            if folder_asked {
+                report.remained.push(FOLDERS.to_owned());
             }
             return report;
         }
-        report.deleted.push((*what).to_owned());
+        report.deleted.push(place.what.to_owned());
     }
     // 2. The keys.
     for (index, key) in keys.iter().enumerate() {
@@ -145,23 +155,28 @@ pub fn run(places: &Places, request: &Request, keys: &[Key], stamp: u64) -> Repo
                 eprintln!("[lexcraft] wipe: {}: {why}", key.what);
                 report.failed = true;
                 report.remained.extend(keys[index..].iter().map(|key| key.what.to_owned()));
-                if request.folders && places.practices.is_some() {
-                    report.remained.push("le cartelle delle pratiche".to_owned());
+                if folder_asked {
+                    report.remained.push(FOLDERS.to_owned());
                 }
                 return report;
             }
         }
     }
-    // 3. The practices' folders, only when asked.
+    // 3. The practices' folders, only when asked, only what the manifest lists.
     if let (true, Some(root)) = (request.folders, &places.practices) {
-        match remove_entries(root, &request.entries, &request.keep) {
-            Ok(Left { kept, others }) => {
-                report.deleted.push("le cartelle delle pratiche".to_owned());
-                if kept {
-                    report.remained.push(format!("i tuoi file che erano nella cartella prima di LexCraft ({})", root.join("_lexcraft").join("preesistenti").display()));
-                }
-                if others > 0 {
-                    report.remained.push(format!("{others} altri elementi nella cartella {}, che non erano di LexCraft", root.display()));
+        let Some(manifest) = manifest else {
+            report.failed = true;
+            report.remained.push(FOLDERS.to_owned());
+            return report;
+        };
+        match remove_listed(root, manifest) {
+            Ok(left) => {
+                report.deleted.push(FOLDERS.to_owned());
+                if left > 0 {
+                    report.remained.push(format!(
+                        "{left} elementi nella cartella {}: i file che vi hai aggiunto tu e quelli che c'erano prima di LexCraft",
+                        root.display()
+                    ));
                 }
             }
             Err(why) => {
@@ -174,95 +189,105 @@ pub fn run(places: &Places, request: &Request, keys: &[Key], stamp: u64) -> Repo
     report
 }
 
-/// A folder renamed beside itself, then removed. A folder that is not there is already deleted.
-fn remove_folder(folder: &Path, stamp: u64) -> Result<(), String> {
+/// A folder renamed beside itself, then removed; with entries to spare, its other entries moved aside into a new folder
+/// beside it, then that removed. A folder that is not there is already deleted.
+fn remove_folder(folder: &Path, spare: &[&str], stamp: u64) -> Result<(), String> {
     if std::fs::symlink_metadata(folder).is_err() {
         return Ok(());
     }
     let name = folder.file_name().ok_or("no name")?.to_string_lossy();
     let aside = folder.with_file_name(format!("{name}{LEFTOVER}{stamp}"));
-    std::fs::rename(folder, &aside).map_err(|e| format!("renaming: {e}"))?;
+    if spare.is_empty() {
+        std::fs::rename(folder, &aside).map_err(|e| format!("renaming: {e}"))?;
+    } else {
+        std::fs::create_dir(&aside).map_err(|e| format!("making the folder aside: {e}"))?;
+        for entry in std::fs::read_dir(folder).map_err(|e| format!("listing: {e}"))? {
+            let entry = entry.map_err(|e| format!("listing: {e}"))?;
+            if spare.iter().any(|kept| entry.file_name() == *kept) {
+                continue;
+            }
+            std::fs::rename(entry.path(), aside.join(entry.file_name())).map_err(|e| format!("moving aside: {e}"))?;
+        }
+    }
     std::fs::remove_dir_all(&aside).map_err(|e| format!("removing (again at the next start): {e}"))
 }
 
-/// What stayed in the practices' folder.
-#[derive(Debug, PartialEq, Eq)]
-struct Left {
-    /// A `keep` path was there and stayed.
-    kept: bool,
-    /// Entries at the root that were not LexCraft's.
-    others: usize,
+/// Whether every folder on the way from `root` to `relative`'s last part is a real folder, never a link.
+fn no_link_on_the_way(root: &Path, relative: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    let parts: Vec<Component> = relative.components().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
-fn remove_entries(root: &Path, entries: &[String], keep: &[PathBuf]) -> Result<Left, String> {
-    let mut kept = false;
-    for name in entries {
-        let path = root.join(name);
-        let kept_inside: Vec<&Path> = keep.iter().filter_map(|k| k.strip_prefix(name).ok()).filter(|rest| rest.components().next().is_some()).collect();
-        kept |= remove_except(&path, &kept_inside).map_err(|e| format!("{name}: {e}"))?;
+/// Removes from `root` the files and folders the manifest lists, then the folders left empty, deepest first, then the
+/// root if empty. Returns how many entries the root still holds.
+fn remove_listed(root: &Path, manifest: &Manifest) -> Result<usize, String> {
+    let mut parents = std::collections::BTreeSet::new();
+    for relative in manifest.files.iter().chain(&manifest.dirs) {
+        let mut parent = relative.parent();
+        while let Some(dir) = parent.filter(|dir| dir.components().next().is_some()) {
+            parents.insert(dir.to_path_buf());
+            parent = dir.parent();
+        }
     }
-    let others = match std::fs::read_dir(root) {
+    for relative in &manifest.files {
+        if !no_link_on_the_way(root, relative) {
+            continue;
+        }
+        let path = root.join(relative);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {} // not a file LexCraft wrote
+            Ok(_) => remove_link_or_file(&path).map_err(|e| format!("a file: {e}"))?,
+            Err(_) => {}
+        }
+    }
+    for relative in &manifest.dirs {
+        if !no_link_on_the_way(root, relative) {
+            continue;
+        }
+        let path = root.join(relative);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => remove_link_or_file(&path).map_err(|e| format!("a link: {e}"))?,
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path).map_err(|e| format!("a folder: {e}"))?,
+            _ => {}
+        }
+    }
+    let mut parents: Vec<PathBuf> = parents.into_iter().collect();
+    parents.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for relative in parents {
+        let path = root.join(&relative);
+        let real_dir = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+        if real_dir && no_link_on_the_way(root, &relative) {
+            let _ = std::fs::remove_dir(path); // only when empty
+        }
+    }
+    let left = match std::fs::read_dir(root) {
         Ok(listing) => listing.count(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Left { kept, others: 0 }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.to_string()),
     };
-    if others == 0 {
+    if left == 0 {
         std::fs::remove_dir(root).map_err(|e| e.to_string())?;
     }
-    let others = if kept { others.saturating_sub(1) } else { others };
-    Ok(Left { kept, others })
-}
-
-/// Removes `path`, except the paths below it in `keep` (relative to it) and the folders that lead to them. A link is
-/// removed as a link, never followed. Whether anything was kept.
-fn remove_except(path: &Path, keep: &[&Path]) -> std::io::Result<bool> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if keep.iter().any(|k| k.as_os_str().is_empty()) {
-        return Ok(true);
-    }
-    if !meta.is_dir() {
-        remove_link_or_file(path)?;
-        return Ok(false);
-    }
-    if keep.is_empty() {
-        std::fs::remove_dir_all(path)?;
-        return Ok(false);
-    }
-    let mut kept = false;
-    for child in std::fs::read_dir(path)? {
-        let child = child?;
-        let name = child.file_name();
-        let below: Vec<&Path> = keep
-            .iter()
-            .filter_map(|k| {
-                let mut parts = k.components();
-                match parts.next() {
-                    Some(Component::Normal(first)) if first == name.as_os_str() => Some(parts.as_path()),
-                    _ => None,
-                }
-            })
-            .collect();
-        kept |= remove_except(&child.path(), &below)?;
-    }
-    if !kept {
-        std::fs::remove_dir(path)?;
-    }
-    Ok(kept)
+    Ok(left)
 }
 
 fn remove_link_or_file(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         // A link to a folder is a folder entry on Windows: removed as one, its target untouched.
-        Err(_) if cfg!(windows) => std::fs::remove_dir(path),
+        Err(error) if cfg!(windows) => std::fs::remove_dir(path).inspect_err(|_| eprintln!("[lexcraft] wipe: removing a file: {error}")),
         other => other,
     }
 }
 
-/// At start: the folders a wipe renamed and could not remove, beside each of `folders`, removed now.
+/// At start: the folders a wipe renamed or made aside and could not remove, beside each of `folders`, removed now.
 pub fn sweep_leftovers(folders: &[PathBuf]) {
     for folder in folders {
         let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else { continue };
@@ -280,17 +305,28 @@ pub fn sweep_leftovers(folders: &[PathBuf]) {
     }
 }
 
-/// What the lawyer reads after a deletion that did not complete.
-pub fn message(report: &Report) -> String {
-    let mut text = String::from("LexCraft non è riuscito a cancellare tutti i dati di questo computer.");
-    if !report.deleted.is_empty() {
+/// What the lawyer reads after a deletion that did not complete, or that left something: None when all went.
+pub fn message(report: &Report) -> Option<String> {
+    if !report.failed && report.remained.is_empty() {
+        return None;
+    }
+    let mut text = if report.failed {
+        String::from("LexCraft non è riuscito a cancellare tutti i dati di questo computer.")
+    } else {
+        String::from("I dati di LexCraft su questo computer sono stati cancellati.")
+    };
+    if report.failed && !report.deleted.is_empty() {
         text.push_str(&format!("\n\nCancellati: {}.", report.deleted.join("; ")));
     }
     if !report.remained.is_empty() {
         text.push_str(&format!("\n\nRimasti: {}.", report.remained.join("; ")));
     }
-    text.push_str("\n\nLexCraft ora riparte. Puoi riprovare da Impostazioni → Dati e privacy.");
-    text
+    text.push_str(if report.failed {
+        "\n\nLexCraft ora riparte. Puoi riprovare da Impostazioni → Dati e privacy."
+    } else {
+        "\n\nLexCraft ora riparte come al primo avvio."
+    });
+    Some(text)
 }
 
 #[cfg(test)]
@@ -299,7 +335,8 @@ mod tests {
     use keyring_core::api::CredentialStoreApi;
     use std::fs;
 
-    const LINE: &str = "LEXCRAFT_WIPE folders=1 entries=_lexcraft,Pratiche,Note%20ancorate,Scadenzario,AGENTS.md,CLAUDE.md,README.md keep=_lexcraft%2Fpreesistenti";
+    const FOLDERS_ON: Request = Request { folders: true };
+    const FOLDERS_OFF: Request = Request { folders: false };
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lexcraft-wipe-{name}-{}", crate::key::launch_secret().unwrap()));
@@ -312,44 +349,54 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
-    #[test]
-    fn reads_the_servers_line_strictly() {
-        let request = parse_line(LINE).unwrap();
-        assert!(request.folders);
-        assert_eq!(request.entries, ["_lexcraft", "Pratiche", "Note ancorate", "Scadenzario", "AGENTS.md", "CLAUDE.md", "README.md"]);
-        assert_eq!(request.keep, [PathBuf::from("_lexcraft").join("preesistenti")]);
-        assert_eq!(parse_line(&format!("{LINE}\r")), Some(request));
-        assert!(!parse_line(&LINE.replace("folders=1", "folders=0")).unwrap().folders);
-        assert_eq!(parse_line("LEXCRAFT_WIPE folders=0 entries= keep=").unwrap().entries, Vec::<String>::new());
-        for odd in [
-            "LEXCRAFT_WIPE folders=2 entries=a keep=",
-            "LEXCRAFT_WIPE folders=1 entries=a",
-            "LEXCRAFT_WIPE folders=1 entries=a keep= more",
-            "LEXCRAFT_WIPE  folders=1 entries=a keep=",
-            "LEXCRAFT_WIPE folders=1 entries=.. keep=",
-            "LEXCRAFT_WIPE folders=1 entries=. keep=",
-            "LEXCRAFT_WIPE folders=1 entries=a%2Fb keep=",
-            "LEXCRAFT_WIPE folders=1 entries=a%5Cb keep=",
-            "LEXCRAFT_WIPE folders=1 entries=C%3A keep=",
-            "LEXCRAFT_WIPE folders=1 entries=a,,b keep=",
-            "LEXCRAFT_WIPE folders=1 entries=a%2 keep=",
-            "LEXCRAFT_WIPE folders=1 entries=a%00 keep=",
-            "LEXCRAFT_WIPE folders=1 entries=a keep=%2Fetc",
-            "LEXCRAFT_WIPE folders=1 entries=a keep=a%2F..%2Fb",
-            "LEXCRAFT_WIPE folders=1 entries=a keep=a%2F%2Fb",
-            "LEXCRAFT_WIPEX folders=1 entries=a keep=",
-            "LEXCRAFT_OPEN_WEB path=/",
-        ] {
-            assert_eq!(parse_line(odd), None, "{odd}");
-        }
-        let many = (0..=MAX_ITEMS).map(|i| format!("e{i}")).collect::<Vec<_>>().join(",");
-        assert_eq!(parse_line(&format!("LEXCRAFT_WIPE folders=1 entries={many} keep=")), None);
+    fn manifest(files: &[&str], dirs: &[&str]) -> Manifest {
+        parse_manifest(&serde_json::json!({ "version": 1, "files": files, "dirs": dirs }).to_string()).unwrap()
     }
 
-    /// A [PROVA] profile: a data folder, a config folder, logs, a practices' folder with the lawyer's own things in it.
+    #[test]
+    fn reads_the_servers_line_strictly() {
+        assert_eq!(parse_line("LEXCRAFT_WIPE folders=1"), Some(FOLDERS_ON));
+        assert_eq!(parse_line("LEXCRAFT_WIPE folders=0\r"), Some(FOLDERS_OFF));
+        for odd in ["LEXCRAFT_WIPE folders=2", "LEXCRAFT_WIPE folders=1 more", "LEXCRAFT_WIPE  folders=1", "LEXCRAFT_WIPEX folders=1", "LEXCRAFT_OPEN_WEB path=/"] {
+            assert_eq!(parse_line(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn reads_the_manifest_strictly() {
+        let read = manifest(&["Pratiche/P-001 [PROVA]/P-001.md", "README.md"], &["_lexcraft/fonti-modificate"]);
+        assert_eq!(read.files, [PathBuf::from("Pratiche").join("P-001 [PROVA]").join("P-001.md"), PathBuf::from("README.md")]);
+        for odd in [
+            r#"{"version":2,"files":[],"dirs":[]}"#,
+            r#"{"version":1,"files":[]}"#,
+            r#"{"version":1,"files":["../fuori"],"dirs":[]}"#,
+            r#"{"version":1,"files":["a/../../b"],"dirs":[]}"#,
+            r#"{"version":1,"files":["/etc/passwd"],"dirs":[]}"#,
+            r#"{"version":1,"files":["a//b"],"dirs":[]}"#,
+            r#"{"version":1,"files":["a\\b"],"dirs":[]}"#,
+            r#"{"version":1,"files":["C:/x"],"dirs":[]}"#,
+            r#"{"version":1,"files":["."],"dirs":[]}"#,
+            r#"{"version":1,"files":[""],"dirs":[]}"#,
+            r#"{"version":1,"files":[1],"dirs":[]}"#,
+            "non json",
+        ] {
+            assert!(parse_manifest(odd).is_err(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_trial_with_the_real_keychain_service_deletes_nothing() {
+        assert!(trial_reaches_real_keys(true, "it.lexcraft.app"));
+        assert!(!trial_reaches_real_keys(true, "it.lexcraft.app.test-x"));
+        assert!(!trial_reaches_real_keys(false, "it.lexcraft.app"));
+    }
+
+    /// A [PROVA] profile: a data folder, a config folder, logs, and a practices' folder that already held the lawyer's
+    /// own archive (a `Pratiche/` and a `README.md` of theirs) when LexCraft was given it.
     struct Profile {
         base: PathBuf,
         places: Places,
+        manifest: Manifest,
     }
 
     fn profile(name: &str) -> Profile {
@@ -359,16 +406,29 @@ mod tests {
         write(&data.join("pratica-files").join("p1").join("atto.pdf"), "[PROVA]");
         write(&config.join("practice-folder.json"), "{}");
         write(&logs.join("server.log"), "[PROVA]");
+        // LexCraft's.
         write(&practices.join("Pratiche").join("P-001 [PROVA]").join("P-001.md"), "[PROVA]");
+        write(&practices.join("Pratiche").join("P-001 [PROVA]").join("Eventi").join("E-0001.md"), "[PROVA]");
         write(&practices.join("_lexcraft").join("conflitti.md"), "[PROVA]");
-        write(&practices.join("_lexcraft").join("preesistenti").join("README.md"), "il mio README di prima");
+        write(&practices.join("_lexcraft").join("fonti-modificate").join("copia.md"), "[PROVA]");
         write(&practices.join("README.md"), "guida di LexCraft");
-        write(&practices.join("Contratti miei").join("bozza.docx"), "[PROVA] non di LexCraft");
+        // The lawyer's own: an archive that was there, a file added to a practice, their README set aside.
+        write(&practices.join("Pratiche").join("Archivio 2019").join("Bianchi.docx"), "[PROVA] dell'avvocato");
+        write(&practices.join("Pratiche").join("P-001 [PROVA]").join("mio appunto.txt"), "[PROVA] dell'avvocato");
+        write(&practices.join("_lexcraft").join("preesistenti").join("README.md"), "il mio README di prima");
+        let manifest = manifest(
+            &["Pratiche/P-001 [PROVA]/P-001.md", "Pratiche/P-001 [PROVA]/Eventi/E-0001.md", "_lexcraft/conflitti.md", "README.md"],
+            &["_lexcraft/fonti-modificate", "_lexcraft/versioni-sostituite"],
+        );
         let places = Places {
-            folders: vec![("l'archivio delle pratiche e i documenti", data), ("le impostazioni", config), ("i registri", logs)],
+            folders: vec![
+                Place { what: "l'archivio delle pratiche", folder: data, spare: vec![] },
+                Place { what: "le impostazioni", folder: config, spare: vec![] },
+                Place { what: "i registri", folder: logs, spare: vec![] },
+            ],
             practices: Some(practices),
         };
-        Profile { base, places }
+        Profile { base, places, manifest }
     }
 
     fn keys(service: &str) -> Vec<Key> {
@@ -386,37 +446,38 @@ mod tests {
 
     #[test]
     fn deletes_the_data_and_the_keys_and_leaves_the_folders_unless_asked() {
-        let Profile { base, places } = profile("no-folders");
+        let Profile { base, places, manifest } = profile("no-folders");
         let keys = keys("test-wipe-a");
-        let request = Request { folders: false, ..parse_line(LINE).unwrap() };
-        let report = run(&places, &request, &keys, 7);
+        let report = run(&places, FOLDERS_OFF, Some(&manifest), &keys, 7);
         assert!(!report.failed, "{report:?}");
-        for (_, folder) in &places.folders {
-            assert!(!folder.exists(), "{}", folder.display());
+        for place in &places.folders {
+            assert!(!place.folder.exists(), "{}", place.folder.display());
         }
         for key in &keys {
             assert!(matches!(key.entry.get_password(), Err(keyring_core::Error::NoEntry)));
         }
         assert!(places.practices.as_ref().unwrap().join("Pratiche").join("P-001 [PROVA]").join("P-001.md").exists());
         assert_eq!(report.remained, Vec::<String>::new());
-        assert_eq!(report.deleted.len(), 5);
+        assert_eq!(message(&report), None);
         fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
-    fn with_the_box_removes_only_lexcrafts_entries_and_keeps_the_lawyers_own_files() {
-        let Profile { base, places } = profile("folders");
+    fn with_the_box_removes_only_what_lexcraft_wrote_and_keeps_the_lawyers_own_archive() {
+        let Profile { base, places, manifest } = profile("folders");
         let keys = keys("test-wipe-b");
-        let report = run(&places, &parse_line(LINE).unwrap(), &keys, 7);
+        let report = run(&places, FOLDERS_ON, Some(&manifest), &keys, 7);
         assert!(!report.failed, "{report:?}");
         let root = places.practices.as_ref().unwrap();
-        assert!(!root.join("Pratiche").exists());
-        assert!(!root.join("README.md").exists());
-        assert!(!root.join("_lexcraft").join("conflitti.md").exists());
+        for gone in ["Pratiche/P-001 [PROVA]/P-001.md", "Pratiche/P-001 [PROVA]/Eventi", "_lexcraft/conflitti.md", "_lexcraft/fonti-modificate", "README.md"] {
+            assert!(fs::symlink_metadata(root.join(gone)).is_err(), "{gone}");
+        }
+        assert_eq!(fs::read_to_string(root.join("Pratiche").join("Archivio 2019").join("Bianchi.docx")).unwrap(), "[PROVA] dell'avvocato");
+        assert!(root.join("Pratiche").join("P-001 [PROVA]").join("mio appunto.txt").exists());
         assert_eq!(fs::read_to_string(root.join("_lexcraft").join("preesistenti").join("README.md")).unwrap(), "il mio README di prima");
-        assert!(root.join("Contratti miei").join("bozza.docx").exists());
-        assert_eq!(report.remained.len(), 2, "{report:?}");
-        assert!(report.remained[1].starts_with("1 altri elementi"));
+        assert_eq!(report.remained.len(), 1, "{report:?}");
+        assert!(report.remained[0].starts_with("2 elementi"), "{report:?}");
+        assert!(message(&report).unwrap().starts_with("I dati di LexCraft su questo computer sono stati cancellati."));
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -427,26 +488,58 @@ mod tests {
         write(&root.join("Pratiche").join("P-001").join("P-001.md"), "[PROVA]");
         write(&root.join("AGENTS.md"), "[PROVA]");
         let places = Places { folders: vec![], practices: Some(root.clone()) };
-        let report = run(&places, &parse_line(LINE).unwrap(), &[], 7);
+        let report = run(&places, FOLDERS_ON, Some(&manifest(&["Pratiche/P-001/P-001.md", "AGENTS.md"], &[])), &[], 7);
         assert!(!report.failed && report.remained.is_empty(), "{report:?}");
         assert!(!root.exists());
         fs::remove_dir_all(base).unwrap();
     }
 
+    #[test]
+    fn without_the_manifest_the_folder_is_left_and_said() {
+        let Profile { base, places, .. } = profile("no-manifest");
+        let report = run(&places, FOLDERS_ON, None, &[], 7);
+        assert!(report.failed);
+        assert_eq!(report.remained, [FOLDERS]);
+        assert!(places.practices.as_ref().unwrap().join("README.md").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
-    fn removes_a_link_as_a_link_and_never_what_it_points_to() {
+    fn never_goes_through_a_link_and_removes_a_listed_link_as_a_link() {
         let base = temp("link");
         let root = base.join("root");
         let outside = base.join("fuori");
-        write(&outside.join("importante.txt"), "[PROVA] da non toccare");
-        fs::create_dir_all(&root).unwrap();
+        write(&outside.join("P-001.md"), "[PROVA] da non toccare");
+        write(&outside.join("copia.md"), "[PROVA] da non toccare");
+        fs::create_dir_all(root.join("_lexcraft")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("Pratiche")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("_lexcraft").join("fonti-modificate")).unwrap();
+        std::os::unix::fs::symlink(outside.join("P-001.md"), root.join("README.md")).unwrap();
         let places = Places { folders: vec![], practices: Some(root.clone()) };
-        let report = run(&places, &parse_line(LINE).unwrap(), &[], 7);
+        let listed = manifest(&["Pratiche/P-001.md", "README.md"], &["_lexcraft/fonti-modificate"]);
+        let report = run(&places, FOLDERS_ON, Some(&listed), &[], 7);
         assert!(!report.failed, "{report:?}");
-        assert!(fs::symlink_metadata(root.join("Pratiche")).is_err());
-        assert!(outside.join("importante.txt").exists());
+        assert!(outside.join("P-001.md").exists() && outside.join("copia.md").exists());
+        assert!(fs::symlink_metadata(root.join("README.md")).is_err(), "a listed link goes, as a link");
+        assert!(fs::symlink_metadata(root.join("_lexcraft").join("fonti-modificate")).is_err(), "a listed folder that is a link goes, as a link");
+        assert!(fs::symlink_metadata(root.join("Pratiche")).is_ok(), "a link on the way is never followed nor removed");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn spares_an_entry_the_window_holds_and_moves_the_rest_aside() {
+        let base = temp("spare");
+        let data = base.join("it.lexcraft.app");
+        write(&data.join("lexcraft.db"), "[PROVA]");
+        write(&data.join("work-files").join("v1"), "[PROVA]");
+        write(&data.join("EBWebView").join("Local Storage").join("x"), "finestra");
+        let places = Places { folders: vec![Place { what: "l'archivio", folder: data.clone(), spare: vec!["EBWebView"] }], practices: None };
+        let report = run(&places, FOLDERS_OFF, None, &[], 9);
+        assert!(!report.failed, "{report:?}");
+        assert!(!data.join("lexcraft.db").exists() && !data.join("work-files").exists());
+        assert!(data.join("EBWebView").join("Local Storage").join("x").exists());
+        assert!(!base.join("it.lexcraft.app.cancellazione-9").exists());
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -454,47 +547,42 @@ mod tests {
     #[test]
     fn a_folder_that_cannot_be_renamed_stops_everything_after_it_and_says_what_remained() {
         use std::os::unix::fs::PermissionsExt;
-        let Profile { base, places } = profile("fail-rename");
-        let config = &places.folders[1].1;
-        // The parent of the config folder cannot be written: the rename fails.
+        let Profile { base, mut places, manifest } = profile("fail-rename");
+        // The config folder moved into a folder that cannot be written: the rename fails.
         let holder = base.join("bloccata");
         fs::create_dir_all(&holder).unwrap();
-        let config_moved = holder.join("config");
-        fs::rename(config, &config_moved).unwrap();
+        let config = holder.join("config");
+        fs::rename(&places.folders[1].folder, &config).unwrap();
+        places.folders[1].folder = config.clone();
         fs::set_permissions(&holder, fs::Permissions::from_mode(0o555)).unwrap();
-        let places = Places { folders: vec![places.folders[0].clone(), ("le impostazioni", config_moved.clone()), places.folders[2].clone()], practices: places.practices.clone() };
         let keys = keys("test-wipe-d");
-        let report = run(&places, &parse_line(LINE).unwrap(), &keys, 7);
+        let report = run(&places, FOLDERS_ON, Some(&manifest), &keys, 7);
         fs::set_permissions(&holder, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(report.failed);
-        assert_eq!(report.deleted, ["l'archivio delle pratiche e i documenti"]);
-        assert_eq!(
-            report.remained,
-            ["le impostazioni", "i registri", "l'accesso a LexCraft online salvato", "la chiave nel portachiavi", "le cartelle delle pratiche"]
-        );
-        // Nothing after the data was touched: the keys and the practices' folder are as they were.
+        assert_eq!(report.deleted, ["l'archivio delle pratiche"]);
+        assert_eq!(report.remained, ["le impostazioni", "i registri", "l'accesso a LexCraft online salvato", "la chiave nel portachiavi", FOLDERS]);
         for key in &keys {
             assert_eq!(key.entry.get_password().unwrap(), "[PROVA]");
         }
-        assert!(places.practices.as_ref().unwrap().join("Pratiche").exists());
-        assert!(config_moved.join("practice-folder.json").exists());
-        assert!(message(&report).contains("Rimasti: le impostazioni; i registri;"));
+        assert!(places.practices.as_ref().unwrap().join("README.md").exists());
+        assert!(config.join("practice-folder.json").exists());
+        assert!(message(&report).unwrap().contains("Rimasti: le impostazioni; i registri;"));
         fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn a_key_that_cannot_be_deleted_stops_before_the_folder() {
-        let Profile { base, places } = profile("fail-key");
+        let Profile { base, places, manifest } = profile("fail-key");
         let store = keyring_core::mock::Store::new().unwrap();
         let entry = store.build("test-wipe-e", "database-key", None).unwrap();
         entry.set_password("[PROVA]").unwrap();
         let mock = entry.as_any().downcast_ref::<keyring_core::mock::Cred>().unwrap();
         mock.set_error(keyring_core::Error::PlatformFailure("[PROVA] portachiavi bloccato".into()));
         let keys = vec![Key { what: "la chiave nel portachiavi", entry }];
-        let report = run(&places, &parse_line(LINE).unwrap(), &keys, 7);
+        let report = run(&places, FOLDERS_ON, Some(&manifest), &keys, 7);
         assert!(report.failed);
-        assert_eq!(report.remained, ["la chiave nel portachiavi", "le cartelle delle pratiche"]);
-        assert!(places.practices.as_ref().unwrap().join("Pratiche").exists());
+        assert_eq!(report.remained, ["la chiave nel portachiavi", FOLDERS]);
+        assert!(places.practices.as_ref().unwrap().join("README.md").exists());
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -513,8 +601,8 @@ mod tests {
                 Key { what, entry }
             })
             .collect();
-        let Profile { base, places } = profile("system");
-        let report = run(&places, &Request { folders: false, ..parse_line(LINE).unwrap() }, &keys, 7);
+        let Profile { base, places, manifest } = profile("system");
+        let report = run(&places, FOLDERS_OFF, Some(&manifest), &keys, 7);
         assert!(!report.failed, "{report:?}");
         for account in [crate::online::ACCOUNT, crate::key::ACCOUNT] {
             assert!(matches!(crate::key::entry(&service, account).unwrap().get_password(), Err(keyring_core::Error::NoEntry)));
@@ -537,5 +625,4 @@ mod tests {
         }
         fs::remove_dir_all(base).unwrap();
     }
-
 }

@@ -71,10 +71,11 @@ npx tauri dev                                          # the window, on this com
   printable ASCII, no space or backslash, at most 512 bytes), joins it to the build's origin and opens it; the page
   never learns the origin, and a build without one opens nothing.
   «Cancella i dati di questo computer» (T201, lexcraft-core's spec `2026-12-17-desktop-wipe-local-data-design`): the
-  server writes `LEXCRAFT_WIPE folders=<0|1> entries=<names> keep=<paths>` (`wipe::parse_line`, strict), and the shell
-  stops it and deletes in order, stopping at the first failure: the data, config and logs folders (each renamed aside,
-  then removed; leftovers swept at the next start), the keychain items, then, if asked, only the named entries at the
-  practices' folder's root (never a link's target, never `keep`). Then the window's storage and a restart.
+  server writes `wipe-manifest.json` in the data folder (with the box) and `LEXCRAFT_WIPE folders=<0|1>`
+  (`wipe::parse_line`, strict). The shell reads the manifest first, stops the server and deletes in order, stopping at
+  the first failure: the data, config and logs folders (each renamed aside, then removed; leftovers swept at the next
+  start; WebView2's `EBWebView` spared on Windows), the keychain items, then, if asked, only the files the manifest
+  lists in the practices' folder, never through a link. A trial without `LEXCRAFT_KEY_SERVICE` deletes nothing.
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.

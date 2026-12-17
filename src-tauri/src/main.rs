@@ -497,7 +497,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         // Once: the first line takes what to delete. Off the thread that reads the server, which the stop waits for.
         let Some((places, service, online)) = places.lock().unwrap().take() else { return };
         let handle = wiping.clone();
-        std::thread::spawn(move || wipe_computer(&handle, &request, &places, &service, online.as_ref()));
+        std::thread::spawn(move || wipe_computer(&handle, request, &places, &service, online.as_ref()));
     };
     let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings, on_wipe) {
         Ok(server) => server,
@@ -527,28 +527,51 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
 
 /// The folders «Cancella i dati di questo computer» removes whole, in the lawyer's words (T201): the data folder; in a
 /// release build also the config folder and the logs. A development run on a folder of its own (`dev_run`) removes
-/// that folder alone: the computer's own LexCraft is never touched by a trial.
-fn wiped_places(handle: &AppHandle, data: &std::path::Path) -> Vec<(&'static str, PathBuf)> {
-    let mut places = vec![("l'archivio delle pratiche, i documenti e le copie", data.to_path_buf())];
+/// that folder alone. On Windows the window's own data (WebView2's `EBWebView`) sits in the data folder and stays open
+/// while the window lives: it is spared, and cleared with the window's storage.
+fn wiped_places(handle: &AppHandle, data: &std::path::Path) -> Vec<wipe::Place> {
+    let spare = if cfg!(windows) { vec!["EBWebView"] } else { vec![] };
+    let mut places = vec![wipe::Place { what: "l'archivio delle pratiche, i documenti e le copie", folder: data.to_path_buf(), spare }];
     if dev_run().is_none() {
-        if let Ok(config) = handle.path().app_config_dir() {
-            places.push(("le impostazioni di questo computer", config));
+        if let Ok(folder) = handle.path().app_config_dir() {
+            places.push(wipe::Place { what: "le impostazioni di questo computer", folder, spare: vec![] });
         }
-        if let Ok(logs) = handle.path().app_log_dir() {
-            places.push(("i registri", logs));
+        if let Ok(folder) = handle.path().app_log_dir() {
+            places.push(wipe::Place { what: "i registri", folder, spare: vec![] });
         }
     }
     places
 }
 
 fn wiped_folders(handle: &AppHandle, data: &std::path::Path) -> Vec<PathBuf> {
-    wiped_places(handle, data).into_iter().map(|(_, folder)| folder).collect()
+    wiped_places(handle, data).into_iter().map(|place| place.folder).collect()
 }
 
-/// The deletion itself (T201, `wipe.rs`): the online access revoked at LexCraft when the network allows, the server
-/// stopped, the steps in order, the window's storage cleared, then the app starts again as at its first launch. A step
-/// that failed is said in a dialog first.
-fn wipe_computer(handle: &AppHandle, request: &wipe::Request, places: &wipe::Places, service: &str, online: Option<&online::Online>) {
+/// The deletion itself (T201, `wipe.rs`): the manifest of the practices' folder read, the online access revoked at
+/// LexCraft when the network allows, the server stopped, the steps in order, the window's storage cleared, then the app
+/// starts again as at its first launch. What failed or remained is said in a dialog first.
+fn wipe_computer(handle: &AppHandle, request: wipe::Request, places: &wipe::Places, service: &str, online: Option<&online::Online>) {
+    let tell = |text: &str| {
+        handle.dialog().message(text).title("LexCraft").kind(MessageDialogKind::Warning).blocking_show();
+    };
+    // A trial on a folder of its own must never reach the installed app's keys (LEXCRAFT_KEY_SERVICE gives it its own).
+    if wipe::trial_reaches_real_keys(dev_run().is_some(), service) {
+        eprintln!("[lexcraft] wipe: refused in a development run without LEXCRAFT_KEY_SERVICE");
+        tell("Prova di sviluppo senza un portachiavi di prova (LEXCRAFT_KEY_SERVICE): nessun dato cancellato.");
+        return;
+    }
+    // The manifest is in the data folder: read before anything is deleted. Without it nothing is.
+    let manifest = match (request.folders, &places.practices, places.folders.first()) {
+        (true, Some(_), Some(data)) => match wipe::read_manifest(&data.folder) {
+            Ok(manifest) => Some(manifest),
+            Err(why) => {
+                eprintln!("[lexcraft] wipe: {why}");
+                tell("LexCraft non ha trovato l'elenco dei file delle cartelle delle pratiche: nessun dato è stato cancellato. Riprova da Impostazioni → Dati e privacy.");
+                return;
+            }
+        },
+        _ => None,
+    };
     if let Some(online) = online {
         online.revoke(std::time::Duration::from_secs(10));
     }
@@ -562,19 +585,22 @@ fn wipe_computer(handle: &AppHandle, request: &wipe::Request, places: &wipe::Pla
     }
     let report = if keys.len() == 2 {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        wipe::run(places, request, &keys, stamp)
+        wipe::run(places, request, manifest.as_ref(), &keys, stamp)
     } else {
         // The keychain cannot be reached: nothing is deleted, so nothing is left half done.
         wipe::Report { deleted: vec![], remained: vec!["tutti i dati: il portachiavi non risponde".to_owned()], failed: true }
     };
     if !report.failed {
         if let Some(window) = handle.get_webview_window("main") {
-            if let Err(why) = window.clear_all_browsing_data() {
-                eprintln!("[lexcraft] wipe: the window's storage: {why}");
+            match window.clear_all_browsing_data() {
+                // Queued, not awaited, by the web view: a moment for it before the process ends.
+                Ok(()) => std::thread::sleep(std::time::Duration::from_millis(1500)),
+                Err(why) => eprintln!("[lexcraft] wipe: the window's storage: {why}"),
             }
         }
-    } else {
-        handle.dialog().message(wipe::message(&report)).title("LexCraft").kind(MessageDialogKind::Warning).blocking_show();
+    }
+    if let Some(text) = wipe::message(&report) {
+        tell(&text);
     }
     handle.restart();
 }
