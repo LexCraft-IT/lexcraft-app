@@ -250,6 +250,10 @@ fn server_command(paths: &Paths) -> Command {
         Some(origin) => command.env("LEXCRAFT_ONLINE_ORIGIN", origin),
         None => command.env_remove("LEXCRAFT_ONLINE_ORIGIN"),
     };
+    // «Impostazioni → Informazioni» (Guglielmo, 17 Dec 2026): this app's version and the day it was built (build.rs),
+    // which the server's /version gives the web; never one from the environment the shell was started from.
+    command.env("LEXCRAFT_APP_VERSION", env!("CARGO_PKG_VERSION"));
+    command.env("LEXCRAFT_APP_BUILT", env!("LEXCRAFT_BUILD_DATE"));
     command
 }
 
@@ -438,6 +442,15 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(args.first().map(String::as_str), Some("--max-semi-space-size=1"));
         assert!(args[1].ends_with("main.cjs"), "the flag goes to Node, before the script: {args:?}");
+    }
+
+    #[test]
+    fn the_server_is_told_the_apps_version_and_build_day() {
+        let command = server_command(&test_paths(None));
+        assert_eq!(env_of(&command, "LEXCRAFT_APP_VERSION"), Some(Some(env!("CARGO_PKG_VERSION").to_owned())));
+        let built = env_of(&command, "LEXCRAFT_APP_BUILT").flatten().expect("the build day");
+        assert_eq!(built.len(), 10);
+        assert!(built.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() }), "{built}");
     }
 
     #[test]
