@@ -250,13 +250,18 @@ fn server_command(paths: &Paths) -> Command {
         Some(origin) => command.env("LEXCRAFT_ONLINE_ORIGIN", origin),
         None => command.env_remove("LEXCRAFT_ONLINE_ORIGIN"),
     };
+    // «Impostazioni → Informazioni» (Guglielmo, 17 Dec 2026): this app's version and the day it was built (build.rs),
+    // which the server's /version gives the web; never one from the environment the shell was started from.
+    command.env("LEXCRAFT_APP_VERSION", env!("CARGO_PKG_VERSION"));
+    command.env("LEXCRAFT_APP_BUILT", env!("LEXCRAFT_BUILD_DATE"));
     command
 }
 
 /// Starts the server and waits for its READY line. Its notices (`LEXCRAFT_NOTIFY`) go to `on_notice`, its asks for
 /// an access token (`LEXCRAFT_ACCESS_NEEDED`) to `on_needed`, its asks for a file (`LEXCRAFT_PICK`) to `on_pick`, and
 /// its lines about the AI applications' connections (`LEXCRAFT_MCP_*`, read strictly by `mcp::parse_line`) to `on_mcp`,
-/// and the lawyer's choices about the sources (`LEXCRAFT_SOURCES_SETTINGS`, `scrapers::parse_settings`) to `on_settings`;
+/// the lawyer's choices about the sources (`LEXCRAFT_SOURCES_SETTINGS`, `scrapers::parse_settings`) to `on_settings`,
+/// and «Cancella i dati di questo computer» (`LEXCRAFT_WIPE`, `wipe::parse_line`) to `on_wipe`;
 /// all run on the thread that reads its stdout, so they must not block.
 pub fn start(
     paths: &Paths,
@@ -268,6 +273,7 @@ pub fn start(
     on_mcp: impl Fn(crate::mcp::Event) + Send + 'static,
     on_open_web: impl Fn(String) + Send + 'static,
     on_settings: impl Fn(crate::scrapers::Settings) + Send + 'static,
+    on_wipe: impl Fn(crate::wipe::Request) + Send + 'static,
 ) -> Result<Server, StartError> {
     std::fs::create_dir_all(&paths.data)?;
     if let Some(dir) = paths.log.parent() {
@@ -320,6 +326,8 @@ pub fn start(
                 on_open_web(path);
             } else if let Some(settings) = crate::scrapers::parse_settings(&line) {
                 on_settings(settings);
+            } else if let Some(request) = crate::wipe::parse_line(&line) {
+                on_wipe(request);
             }
         }
     });
@@ -434,6 +442,15 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(args.first().map(String::as_str), Some("--max-semi-space-size=1"));
         assert!(args[1].ends_with("main.cjs"), "the flag goes to Node, before the script: {args:?}");
+    }
+
+    #[test]
+    fn the_server_is_told_the_apps_version_and_build_day() {
+        let command = server_command(&test_paths(None));
+        assert_eq!(env_of(&command, "LEXCRAFT_APP_VERSION"), Some(Some(env!("CARGO_PKG_VERSION").to_owned())));
+        let built = env_of(&command, "LEXCRAFT_APP_BUILT").flatten().expect("the build day");
+        assert_eq!(built.len(), 10);
+        assert!(built.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() }), "{built}");
     }
 
     #[test]
@@ -634,10 +651,10 @@ mod tests {
         };
         let key = crate::key::new_key().unwrap();
 
-        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY");
+        let first = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY");
         assert!(first.port >= PREFERRED_PORT);
         // A second process on the same folder is refused, with the server's own words.
-        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()) {
+        match start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()) {
             Err(StartError::Exited { stderr, .. }) => assert!(stderr.contains("another LexCraft process"), "{stderr}"),
             Err(other) => panic!("unexpected: {other:?}"),
             Ok(_) => panic!("a second server started on the same folder"),
@@ -647,7 +664,7 @@ mod tests {
         assert_eq!(first.stop(), Some(0));
         assert!(t0.elapsed() < STOP_GRACE);
         // The folder opens again, with the same key.
-        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY again");
+        let again = start(&paths, &key, &crate::key::launch_secret().unwrap(), |_| (), |_| (), |_| (), |_| (), |_| (), |_| (), |_| ()).expect("READY again");
         drop(again);
         let _ = std::fs::remove_dir_all(&work);
     }
