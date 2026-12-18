@@ -13,6 +13,7 @@ mod pick;
 mod scrapers;
 mod sidecar;
 mod account;
+mod archive;
 mod updater;
 mod wipe;
 mod window;
@@ -380,19 +381,25 @@ fn choose_folder(handle: &AppHandle, first_start: bool) -> Option<PathBuf> {
     Some(folder)
 }
 
-/// The system's dialog for the Excel export («Save as») or import («Open»), on the window that asked; `.xlsx` only. It
-/// blocks: off the main thread (`pick::Picker`). None when the lawyer closes it.
-fn choose_workbook(handle: &AppHandle, request: &pick::Request) -> Option<PathBuf> {
-    let mut dialog = handle.dialog().file().add_filter("File Excel", &["xlsx"]);
+/// The system's dialog for the Excel export («Save as») or import («Open»), `.xlsx` only, or for the archive of «Esporta
+/// tutto» and «Importa tutto», `.zip` only; on the window that asked. It blocks: off the main thread (`pick::Picker`).
+/// None when the lawyer closes it.
+fn choose_file(handle: &AppHandle, request: &pick::Request) -> Option<PathBuf> {
+    let mut dialog = match request.ext {
+        pick::Ext::Xlsx => handle.dialog().file().add_filter("File Excel", &["xlsx"]),
+        pick::Ext::Zip => handle.dialog().file().add_filter("Archivio di LexCraft", &["zip"]),
+    };
     if let Ok(documents) = handle.path().document_dir() {
         dialog = dialog.set_directory(documents);
     }
     if let Some(window) = handle.get_webview_window("main") {
         dialog = dialog.set_parent(&window);
     }
-    let chosen = match request.mode {
-        pick::Mode::Save => dialog.set_title("Salva il file Excel").set_file_name(&request.name).blocking_save_file(),
-        pick::Mode::Open => dialog.set_title("Scegli il file Excel da importare").blocking_pick_file(),
+    let chosen = match (request.mode, request.ext) {
+        (pick::Mode::Save, pick::Ext::Xlsx) => dialog.set_title("Salva il file Excel").set_file_name(&request.name).blocking_save_file(),
+        (pick::Mode::Open, pick::Ext::Xlsx) => dialog.set_title("Scegli il file Excel da importare").blocking_pick_file(),
+        (pick::Mode::Save, pick::Ext::Zip) => dialog.set_title("Salva l’archivio di tutto il lavoro").set_file_name(&request.name).blocking_save_file(),
+        (pick::Mode::Open, pick::Ext::Zip) => dialog.set_title("Scegli l’archivio da importare").blocking_pick_file(),
     };
     match chosen? {
         FilePath::Path(path) => Some(path),
@@ -506,7 +513,16 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let routing = Arc::clone(&mcp);
     let on_mcp = move |event: mcp::Event| routing.dispatch(event);
     let dialogs = handle.clone();
-    let picker = pick::Picker::new(move |request| choose_workbook(&dialogs, request));
+    let picker = pick::Picker::new(move |request| choose_file(&dialogs, request), |name| archive::entry(name).and_then(|entry| archive::saved(&entry)));
+    // The password of an archive the lawyer asked to keep (lexcraft-core's «Esporta tutto»): an item of its own, off the
+    // thread that reads the server.
+    let on_archive = move |request: archive::Request| {
+        std::thread::spawn(move || {
+            if !archive::entry(&request.name).is_some_and(|entry| archive::save(&entry, &request)) {
+                eprintln!("[lexcraft] the archive's password was not kept in the keychain");
+            }
+        });
+    };
     let asked = Arc::clone(&picker);
     let on_pick = move |request: pick::Request| asked.dispatch(request);
     // «Cancella i dati di questo computer» (T201): what to delete is read now, as this launch uses it.
@@ -546,7 +562,7 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
             }
         });
     };
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings, on_wipe, on_account) {
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings, on_wipe, on_account, on_archive) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
