@@ -16,7 +16,13 @@ const PREFIX: &str = "LEXCRAFT_ARCHIVE_PASSWORD name=";
 /// The keychain service of the archives' passwords.
 pub const SERVICE: &str = "LexCraft — archivi esportati";
 const MAX_NAME: usize = 255;
+/// The core takes a password of up to 4096 characters; in UTF-8 that is up to four times as many bytes.
 const MAX_SECRET: usize = 4096;
+
+/// The characters of the base64 of `bytes` bytes, with padding.
+const fn base64_len(bytes: usize) -> usize {
+    bytes.div_ceil(3) * 4
+}
 
 /// A password to keep. Its `Debug` never shows the password.
 #[derive(Clone, PartialEq, Eq)]
@@ -35,14 +41,14 @@ impl std::fmt::Debug for Request {
 pub fn parse_line(line: &str) -> Option<Request> {
     let rest = line.strip_suffix('\r').unwrap_or(line).strip_prefix(PREFIX)?;
     let (name, secret) = rest.split_once(" secret=")?;
-    if name.len() > MAX_NAME * 4 + 4 || secret.len() > MAX_SECRET * 4 / 3 + 4 {
+    if name.len() > base64_len(MAX_NAME * 4) || secret.len() > base64_len(MAX_SECRET * 4) {
         return None;
     }
     let name = String::from_utf8(crate::notify::decode_base64(name)?).ok()?;
     let secret = String::from_utf8(crate::notify::decode_base64(secret)?).ok()?;
     let plain = name.chars().count() <= MAX_NAME
         && name.len() > ".zip".len()
-        && name.to_lowercase().ends_with(".zip")
+        && name.ends_with(".zip")
         && !name.starts_with('.')
         && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'));
     (plain && !secret.is_empty() && secret.chars().count() <= MAX_SECRET).then_some(Request { name, secret })
@@ -64,7 +70,8 @@ pub fn entry(name: &str) -> Option<Entry> {
     crate::key::entry(&service_name(), name).ok()
 }
 
-/// Keeps the password; a second archive of the same name replaces the item, as the file replaced the first.
+/// Keeps the password. The core names an archive with its day and time (`LexCraft-tutto-2026-12-18-1605.zip`), so two
+/// archives share an item only when the lawyer gave them one name; then the last one's password is kept.
 pub fn save(entry: &Entry, request: &Request) -> bool {
     entry.set_password(&request.secret).is_ok()
 }
@@ -107,6 +114,7 @@ mod tests {
             line("C:a.zip", "frase"),
             line("a.xlsx", "frase"),
             line(".zip", "frase"),
+            line("a.ZIP", "frase"),
             line("a\n.zip", "frase"),
             line("a.zip", ""),
             format!("LEXCRAFT_ARCHIVE_PASSWORD name={} secret=%%", b64("a.zip")),
@@ -116,6 +124,13 @@ mod tests {
         ] {
             assert_eq!(parse_line(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn takes_the_longest_password_the_core_takes() {
+        let long = "è".repeat(MAX_SECRET);
+        assert_eq!(parse_line(&line("a.zip", &long)).map(|r| r.secret.chars().count()), Some(MAX_SECRET));
+        assert_eq!(parse_line(&line("a.zip", &"è".repeat(MAX_SECRET + 1))), None);
     }
 
     #[test]

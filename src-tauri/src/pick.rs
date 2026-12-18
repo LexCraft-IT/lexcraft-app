@@ -197,6 +197,9 @@ mod tests {
         let zip = base64(b"LexCraft-tutto-2026-12-18.zip");
         assert_eq!(parse_pick(&format!("LEXCRAFT_PICK id={ID} mode=save name={zip} ext=zip")), Some(archive(ID, Mode::Save)));
         assert_eq!(parse_pick(&format!("LEXCRAFT_PICK id={ID} mode=open name={zip} ext=zip")), Some(archive(ID, Mode::Open)));
+        // The core's import, byte for byte (`import.ts`: the name it proposes for the «Open» dialog).
+        let open = base64(b"LexCraft-tutto.zip");
+        assert_eq!(parse_pick(&format!("LEXCRAFT_PICK id={ID} mode=open name={open} ext=zip")).map(|r| (r.mode, r.ext)), Some((Mode::Open, Ext::Zip)));
         // The name and the extension agree, or the line is not a request.
         assert_eq!(parse_pick(&format!("LEXCRAFT_PICK id={ID} mode=save name={zip} ext=xlsx")), None);
         assert_eq!(parse_pick(&format!("LEXCRAFT_PICK id={ID} mode=save name={name} ext=zip")), None);
