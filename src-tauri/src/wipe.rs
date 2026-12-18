@@ -201,7 +201,7 @@ pub fn run(places: &Places, request: Request, manifest: Option<&Manifest>, keys:
 
 /// A folder renamed beside itself, then removed; with entries to spare, its other entries moved aside into a new folder
 /// beside it, then that removed. A folder that is not there is already deleted.
-fn remove_folder(folder: &Path, spare: &[&str], stamp: u64) -> Result<(), String> {
+pub(crate) fn remove_folder(folder: &Path, spare: &[&str], stamp: u64) -> Result<(), String> {
     if std::fs::symlink_metadata(folder).is_err() {
         return Ok(());
     }
