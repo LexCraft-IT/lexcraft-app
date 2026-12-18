@@ -117,10 +117,15 @@ npx tauri dev                                          # the window, on this com
   gets a notice, and the server hears «no» only once he has closed it: the application must not tell a missing file from a
   refusal, by words or by time. A path, a file's or a practice's name is never logged. The contract is lexcraft-core's
   spec `2026-12-08-desktop-local-mcp-design`, section 6.1.
-- **Files the lawyer chooses (Excel)**: the page never names a path. The server writes `LEXCRAFT_PICK id=… mode=<save|open>
-  name=… ext=xlsx` (lexcraft-core's `src/work/excel/pick.ts`), the shell opens the system's dialog and answers on its stdin
-  with `pick id=… path=<base64>` or `pick id=… cancel` (`src-tauri/src/pick.rs`). One dialog at a time; a path is never
-  logged.
+- **Files the lawyer chooses (Excel, the archive of «Esporta tutto»)**: the page never names a path. The server writes
+  `LEXCRAFT_PICK id=… mode=<save|open> name=… ext=<xlsx|zip>` (lexcraft-core's `src/work/excel/pick.ts`), the shell opens
+  the system's dialog offering that extension only and answers on its stdin with `pick id=… path=<base64>` or
+  `pick id=… cancel` (`src-tauri/src/pick.rs`). One dialog at a time; a path is never logged.
+- **The archives' passwords** (lexcraft-core's `2026-12-17-desktop-export-all-design`, `src-tauri/src/archive.rs`): after
+  an export the lawyer asked to keep, `LEXCRAFT_ARCHIVE_PASSWORD name=<base64> secret=<base64>`; the shell keeps it as an
+  item of its own, service «LexCraft — archivi esportati», account the file's name (a trial build: beside its own
+  `LEXCRAFT_KEY_SERVICE`). The wipe never removes it. An archive of the same name opened for «Importa tutto» is answered
+  `pick id=… path=… saved=<base64>`. Neither the line nor the password is ever logged (`Request`'s `Debug` hides it).
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
 - **No client data, no signing material** in the repository. macOS signing and notarization (Developer ID, brought
