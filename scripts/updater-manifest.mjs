@@ -46,7 +46,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const json = manifest({
     version,
     signatures: { 'darwin-aarch64': readFileSync(`${mac}.sig`, 'utf8'), 'windows-x86_64': readFileSync(`${windows}.sig`, 'utf8') },
-    notes: 'Build interna, non firmata da Apple né da Microsoft: solo dati di prova.',
+    notes: 'Build interna: per macOS firmata e notarizzata da Apple, per Windows non ancora firmata. Solo dati di prova.',
     pubDate: new Date().toISOString(),
   });
   writeFileSync(out, `${JSON.stringify(json, null, 2)}\n`);

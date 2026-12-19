@@ -77,6 +77,11 @@ npx tauri dev                                          # the window, on this com
   start; WebView2's `EBWebView` spared on Windows), the keychain items, then, if asked, only what the manifest lists
   in the practices' folder (its files, its own folders, and the layout's folders when empty), never through a link. A
   development build deletes nothing unless `LEXCRAFT_DATA_DIR` and `LEXCRAFT_KEY_SERVICE` are set together, or neither.
+  Connecting an account (T201, lexcraft-core's spec `2026-12-17-desktop-connect-online-account-design`): the server
+  writes `LEXCRAFT_SIGN_OUT` (the account only; sources read online go back to the computer when the build carries
+  them), `LEXCRAFT_SOURCES_CHOOSE` («Fonti e dati…») and `LEXCRAFT_SOURCES_CLEAR` (the scrapers stopped, their data folder
+  removed; never the program) (`account::parse_line`). After the first start's «Leggile online», an app with no account
+  is offered to connect one.
   The server is started without `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `NODE_OPTIONS` and
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
@@ -112,10 +117,15 @@ npx tauri dev                                          # the window, on this com
   gets a notice, and the server hears «no» only once he has closed it: the application must not tell a missing file from a
   refusal, by words or by time. A path, a file's or a practice's name is never logged. The contract is lexcraft-core's
   spec `2026-12-08-desktop-local-mcp-design`, section 6.1.
-- **Files the lawyer chooses (Excel)**: the page never names a path. The server writes `LEXCRAFT_PICK id=… mode=<save|open>
-  name=… ext=xlsx` (lexcraft-core's `src/work/excel/pick.ts`), the shell opens the system's dialog and answers on its stdin
-  with `pick id=… path=<base64>` or `pick id=… cancel` (`src-tauri/src/pick.rs`). One dialog at a time; a path is never
-  logged.
+- **Files the lawyer chooses (Excel, the archive of «Esporta tutto»)**: the page never names a path. The server writes
+  `LEXCRAFT_PICK id=… mode=<save|open> name=… ext=<xlsx|zip>` (lexcraft-core's `src/work/excel/pick.ts`), the shell opens
+  the system's dialog offering that extension only and answers on its stdin with `pick id=… path=<base64>` or
+  `pick id=… cancel` (`src-tauri/src/pick.rs`). One dialog at a time; a path is never logged.
+- **The archives' passwords** (lexcraft-core's `2026-12-17-desktop-export-all-design`, `src-tauri/src/archive.rs`): after
+  an export the lawyer asked to keep, `LEXCRAFT_ARCHIVE_PASSWORD name=<base64> secret=<base64>`; the shell keeps it as an
+  item of its own, service «LexCraft — archivi esportati», account the file's name (a trial build: beside its own
+  `LEXCRAFT_KEY_SERVICE`). The wipe never removes it. An archive of the same name opened for «Importa tutto» is answered
+  `pick id=… path=… saved=<base64>`. Neither the line nor the password is ever logged (`Request`'s `Debug` hides it).
 - **Pins are exact**: crates, npm packages, the Rust toolchain (`rust-toolchain.toml`), Node's binary, CI actions
   by full commit SHA. A version younger than two weeks waits.
 - **No client data, no signing material** in the repository. macOS signing and notarization (Developer ID, brought

@@ -12,6 +12,8 @@ mod online;
 mod pick;
 mod scrapers;
 mod sidecar;
+mod account;
+mod archive;
 mod updater;
 mod wipe;
 mod window;
@@ -181,6 +183,29 @@ impl scrapers::Host for TauriSources {
     fn log(&self, line: &str) {
         eprintln!("[lexcraft] {line}");
     }
+
+    /// The first start's «Leggile online» (T201): with no account connected, the offer to connect one.
+    fn glosse_turned_on(&self) {
+        if let Some(online) = self.handle.state::<OnlineSlot>().0.get() {
+            online.offer_sign_in();
+        }
+    }
+}
+
+/// «Esci da LexCraft online», from the app's menu or the page's (T201): the account only, never the local profile. The
+/// sources read online go back to the computer when this build carries them; either way the lawyer is told.
+fn sign_out_online(handle: &AppHandle) {
+    let online_slot = handle.state::<OnlineSlot>();
+    let Some(online) = online_slot.0.get() else { return };
+    online.sign_out();
+    let sources_slot = handle.state::<SourcesSlot>();
+    let back = sources_slot.0.get().map(|sources| sources.back_to_computer());
+    let said = match back {
+        Some(scrapers::Back::Computer) => "Le fonti si leggono di nuovo su questo computer.",
+        Some(scrapers::Back::NoLocal) => "Questa copia di LexCraft non ha le fonti sul computer: le ricerche chiederanno di collegare di nuovo l'account.",
+        _ => return,
+    };
+    let _ = handle.notification().builder().title("LexCraft").body(said).show();
 }
 
 pub(crate) fn show_window(handle: &AppHandle) {
@@ -279,11 +304,7 @@ fn setup_menu(handle: &AppHandle) {
                 online.sign_in();
             }
         }
-        SIGN_OUT_MENU_ID => {
-            if let Some(online) = app.state::<OnlineSlot>().0.get() {
-                online.sign_out();
-            }
-        }
+        SIGN_OUT_MENU_ID => sign_out_online(app),
         // The question blocks: off the main thread. The server keeps the answer and says it back; only then does the
         // scrapers' process start or stop.
         SOURCES_MENU_ID => {
@@ -360,19 +381,25 @@ fn choose_folder(handle: &AppHandle, first_start: bool) -> Option<PathBuf> {
     Some(folder)
 }
 
-/// The system's dialog for the Excel export («Save as») or import («Open»), on the window that asked; `.xlsx` only. It
-/// blocks: off the main thread (`pick::Picker`). None when the lawyer closes it.
-fn choose_workbook(handle: &AppHandle, request: &pick::Request) -> Option<PathBuf> {
-    let mut dialog = handle.dialog().file().add_filter("File Excel", &["xlsx"]);
+/// The system's dialog for the Excel export («Save as») or import («Open»), `.xlsx` only, or for the archive of «Esporta
+/// tutto» and «Importa tutto», `.zip` only; on the window that asked. It blocks: off the main thread (`pick::Picker`).
+/// None when the lawyer closes it.
+fn choose_file(handle: &AppHandle, request: &pick::Request) -> Option<PathBuf> {
+    let mut dialog = match request.ext {
+        pick::Ext::Xlsx => handle.dialog().file().add_filter("File Excel", &["xlsx"]),
+        pick::Ext::Zip => handle.dialog().file().add_filter("Archivio di LexCraft", &["zip"]),
+    };
     if let Ok(documents) = handle.path().document_dir() {
         dialog = dialog.set_directory(documents);
     }
     if let Some(window) = handle.get_webview_window("main") {
         dialog = dialog.set_parent(&window);
     }
-    let chosen = match request.mode {
-        pick::Mode::Save => dialog.set_title("Salva il file Excel").set_file_name(&request.name).blocking_save_file(),
-        pick::Mode::Open => dialog.set_title("Scegli il file Excel da importare").blocking_pick_file(),
+    let chosen = match (request.mode, request.ext) {
+        (pick::Mode::Save, pick::Ext::Xlsx) => dialog.set_title("Salva il file Excel").set_file_name(&request.name).blocking_save_file(),
+        (pick::Mode::Open, pick::Ext::Xlsx) => dialog.set_title("Scegli il file Excel da importare").blocking_pick_file(),
+        (pick::Mode::Save, pick::Ext::Zip) => dialog.set_title("Salva l’archivio di tutto il lavoro").set_file_name(&request.name).blocking_save_file(),
+        (pick::Mode::Open, pick::Ext::Zip) => dialog.set_title("Scegli l’archivio da importare").blocking_pick_file(),
     };
     match chosen? {
         FilePath::Path(path) => Some(path),
@@ -486,7 +513,16 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     let routing = Arc::clone(&mcp);
     let on_mcp = move |event: mcp::Event| routing.dispatch(event);
     let dialogs = handle.clone();
-    let picker = pick::Picker::new(move |request| choose_workbook(&dialogs, request));
+    let picker = pick::Picker::new(move |request| choose_file(&dialogs, request), |name| archive::entry(name).and_then(|entry| archive::saved(&entry)));
+    // The password of an archive the lawyer asked to keep (lexcraft-core's «Esporta tutto»): an item of its own, off the
+    // thread that reads the server.
+    let on_archive = move |request: archive::Request| {
+        std::thread::spawn(move || {
+            if !archive::entry(&request.name).is_some_and(|entry| archive::save(&entry, &request)) {
+                eprintln!("[lexcraft] the archive's password was not kept in the keychain");
+            }
+        });
+    };
     let asked = Arc::clone(&picker);
     let on_pick = move |request: pick::Request| asked.dispatch(request);
     // «Cancella i dati di questo computer» (T201): what to delete is read now, as this launch uses it.
@@ -499,7 +535,34 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
         let handle = wiping.clone();
         std::thread::spawn(move || wipe_computer(&handle, request, &places, &service, online.as_ref()));
     };
-    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings, on_wipe) {
+    // The page's part in connecting an account (T201): each line is the lawyer's click, handled off the reading thread.
+    let accounting = handle.clone();
+    let on_account = move |line: account::Line| {
+        let handle = accounting.clone();
+        std::thread::spawn(move || match line {
+            account::Line::SignOut => sign_out_online(&handle),
+            account::Line::ChooseSources => {
+                let slot = handle.state::<SourcesSlot>();
+                if let Some(sources) = slot.0.get() {
+                    sources.choose(true);
+                }
+            }
+            account::Line::ClearSources => {
+                let slot = handle.state::<SourcesSlot>();
+                let Some(sources) = slot.0.get() else { return };
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                match sources.clear_data(stamp) {
+                    Ok(()) => {}
+                    Err(scrapers::Cleared::NotOnline) => eprintln!("[lexcraft] the local sources' data: kept, the sources are read on the computer"),
+                    Err(scrapers::Cleared::Partly(why)) => {
+                        eprintln!("[lexcraft] the local sources' data: {why}");
+                        let _ = handle.notification().builder().title("LexCraft").body("Una parte dei dati delle fonti locali è rimasta: sarà tolta al prossimo avvio di LexCraft.").show();
+                    }
+                }
+            }
+        });
+    };
+    let server = match sidecar::start(&paths, &key, &launch, on_notice, on_needed, on_pick, on_mcp, on_open_web, on_settings, on_wipe, on_account, on_archive) {
         Ok(server) => server,
         Err(sidecar::StartError::Exited { stderr, .. }) if stderr.contains("another LexCraft process") => {
             return Err("LexCraft è già aperto su questo computer.".into())
@@ -544,7 +607,10 @@ fn wiped_places(handle: &AppHandle, data: &std::path::Path) -> Vec<wipe::Place> 
 }
 
 fn wiped_folders(handle: &AppHandle, data: &std::path::Path) -> Vec<PathBuf> {
-    wiped_places(handle, data).into_iter().map(|place| place.folder).collect()
+    let mut folders: Vec<PathBuf> = wiped_places(handle, data).into_iter().map(|place| place.folder).collect();
+    // The local sources' data cleared from the page (T201): what stayed of it sits beside the scrapers' own folder.
+    folders.push(data.join("sources"));
+    folders
 }
 
 /// The deletion itself (T201, `wipe.rs`): the manifest of the practices' folder read, the online access revoked at

@@ -203,6 +203,28 @@ pub trait Host: Send + Sync + 'static {
     /// Whether this build can reach LexCraft online.
     fn online(&self) -> bool;
     fn log(&self, line: &str);
+    /// The lawyer just chose «Leggile online» (T201): the host may offer to connect an account.
+    fn glosse_turned_on(&self) {}
+}
+
+/// Why the local sources' data were not cleared (T201).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cleared {
+    /// The sources are read on the computer: nothing was touched.
+    NotOnline,
+    /// Some of it stayed; removed again at the next start.
+    Partly(String),
+}
+
+/// Where the sources are read after leaving the account (T201).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Back {
+    /// They were read online: on the computer again.
+    Computer,
+    /// They were read online and this build has no local sources: the searches will ask to connect again.
+    NoLocal,
+    /// They were not read online: nothing changes.
+    Unchanged,
 }
 
 /// The waits, shortened by the tests.
@@ -381,6 +403,8 @@ impl<H: Host> Sources<H> {
             state.settings
         };
         let online = self.host.online();
+        // The offer to connect an account comes after the last question: never two dialogs at once.
+        let mut glosse_on = false;
         for question in questions(settings, all, online) {
             let shown = dialog(question, online);
             for _ in 0..3 {
@@ -392,11 +416,15 @@ impl<H: Host> Sources<H> {
                 }
                 if let Some(line) = label.and_then(|label| line_for(question, &label)) {
                     self.send(line);
+                    glosse_on |= line == "glosse-online=on";
                 }
                 break;
             }
         }
         self.state.lock().unwrap().asking = false;
+        if glosse_on {
+            self.host.glosse_turned_on();
+        }
     }
 
     fn want(self: &Arc<Self>, wanted: bool) {
@@ -421,6 +449,38 @@ impl<H: Host> Sources<H> {
             }
             run.stop(self.timings.grace);
         }
+    }
+
+    /// After «Esci da LexCraft online» (T201): sources read online go back to the computer, if this build carries them.
+    pub fn back_to_computer(&self) -> Back {
+        let online = self.state.lock().unwrap().settings.is_some_and(|settings| settings.mode == Mode::Online);
+        if !online {
+            return Back::Unchanged;
+        }
+        if !self.paths.python.exists() {
+            return Back::NoLocal;
+        }
+        self.send("sources-mode=local");
+        Back::Computer
+    }
+
+    /// The page's «Rimuovi i dati delle fonti locali» (T201): only while the sources are read online, the process stopped
+    /// first, then the sources' data folder renamed aside and removed, and made again empty. Never the program.
+    pub fn clear_data(self: &Arc<Self>, stamp: u64) -> Result<(), Cleared> {
+        let online = self.state.lock().unwrap().settings.is_some_and(|settings| settings.mode == Mode::Online);
+        if !online {
+            return Err(Cleared::NotOnline);
+        }
+        self.shutdown();
+        let removed = crate::wipe::remove_folder(&self.paths.data, &[], stamp);
+        // Made again whatever happened: the scrapers work in it. What could not be removed is swept at the next start.
+        let made = std::fs::create_dir_all(&self.paths.data);
+        // The lawyer went back to the computer meanwhile (leaving the account): the scrapers start again.
+        if self.state.lock().unwrap().settings.is_some_and(|settings| settings.mode == Mode::Local) {
+            self.want(true);
+        }
+        removed.map_err(Cleared::Partly)?;
+        made.map_err(|e| Cleared::Partly(format!("making the folder again: {e}")))
     }
 
     /// Stops the process for good and waits for it (the shell is quitting, or an update replaces the app): it returns
@@ -767,6 +827,101 @@ mod tests {
         let captured = Captured::default();
         sources.attach(ServerInput::new(captured.clone()));
         (sources, host, captured, dir)
+    }
+
+    // --- T201: leaving the account, the local sources' data, the first start's offer. ---------------------------------
+
+    fn rig_with_python(python: PathBuf) -> (Arc<Sources<Arc<Quiet>>>, Captured, tempdir::Dir) {
+        let dir = tempdir::Dir::new();
+        let paths = Paths { python, script: dir.0.join("local_app.py"), data: dir.0.join("data"), logs: dir.0.join("logs") };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let timings = Timings { ready: Duration::from_secs(1), grace: Duration::from_millis(100), backoff: Duration::from_millis(10), question_delay: Duration::ZERO, hasty: Duration::ZERO };
+        let sources = Sources::with_timings(Arc::new(Quiet::default()), paths, timings);
+        let captured = Captured::default();
+        sources.attach(ServerInput::new(captured.clone()));
+        (sources, captured, dir)
+    }
+
+    fn set_mode(sources: &Sources<Arc<Quiet>>, mode: Mode) {
+        sources.state.lock().unwrap().settings = Some(Settings { mode, glosse: Some(true), counts: Some(false) });
+    }
+
+    #[test]
+    fn leaving_the_account_brings_the_sources_back_to_the_computer_only_when_they_were_online_and_are_here() {
+        let probe = tempdir::Dir::new();
+        let python = probe.0.join("python3");
+        std::fs::write(&python, "").unwrap();
+        let (sources, captured, _dir) = rig_with_python(python);
+        set_mode(&sources, Mode::Local);
+        assert_eq!(sources.back_to_computer(), Back::Unchanged);
+        set_mode(&sources, Mode::Online);
+        assert_eq!(sources.back_to_computer(), Back::Computer);
+        assert_eq!(captured.lines(), ["sources-mode=local"]);
+        // A build without the program: nothing to go back to, and said.
+        let (bare, bare_lines, _bare_dir) = rig_with_python(probe.0.join("missing"));
+        set_mode(&bare, Mode::Online);
+        assert_eq!(bare.back_to_computer(), Back::NoLocal);
+        assert!(bare_lines.lines().is_empty());
+    }
+
+    #[test]
+    fn the_local_sources_data_goes_only_while_the_sources_are_read_online_and_the_folder_is_made_again() {
+        let (sources, _captured, dir) = rig_with_python(PathBuf::from("python3"));
+        let data = dir.0.join("data");
+        std::fs::create_dir_all(data.join("download").join("cache").join("normattiva")).unwrap();
+        std::fs::write(data.join("download").join("cache").join("normattiva").join("x"), "[PROVA]").unwrap();
+        set_mode(&sources, Mode::Local);
+        assert_eq!(sources.clear_data(5), Err(Cleared::NotOnline));
+        assert!(data.join("download").exists());
+        set_mode(&sources, Mode::Online);
+        sources.clear_data(5).unwrap();
+        assert!(data.is_dir());
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        assert!(!dir.0.join("data.cancellazione-5").exists());
+    }
+
+    /// A host that answers «Leggile online» to every question and records the offer.
+    #[derive(Default)]
+    struct Glossing {
+        offered: AtomicU64,
+        /// The questions asked when the offer came: all of them, never one still open.
+        asked: AtomicU64,
+        asked_at_offer: AtomicU64,
+    }
+
+    impl Host for Arc<Glossing> {
+        fn secret(&self) -> Option<String> {
+            None
+        }
+        fn ask(&self, _dialog: &Dialog) -> Option<String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Some("Leggile online".into())
+        }
+        fn online(&self) -> bool {
+            true
+        }
+        fn log(&self, _line: &str) {}
+        fn glosse_turned_on(&self) {
+            self.offered.fetch_add(1, Ordering::SeqCst);
+            self.asked_at_offer.store(self.asked.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn choosing_the_glosse_online_lets_the_host_offer_an_account() {
+        let dir = tempdir::Dir::new();
+        let paths = Paths { python: dir.0.join("python3"), script: dir.0.join("s.py"), data: dir.0.join("data"), logs: dir.0.join("logs") };
+        let host = Arc::new(Glossing::default());
+        let timings = Timings { ready: Duration::from_secs(1), grace: Duration::from_millis(100), backoff: Duration::from_millis(10), question_delay: Duration::ZERO, hasty: Duration::ZERO };
+        let sources = Sources::with_timings(Arc::clone(&host), paths, timings);
+        let captured = Captured::default();
+        sources.attach(ServerInput::new(captured.clone()));
+        sources.choose(true);
+        assert_eq!(host.offered.load(Ordering::SeqCst), 1);
+        // After the last question (the counts), never while one is open.
+        assert_eq!(host.asked_at_offer.load(Ordering::SeqCst), host.asked.load(Ordering::SeqCst));
+        assert_eq!(host.asked.load(Ordering::SeqCst), 3);
+        assert!(captured.lines().contains(&"glosse-online=on".to_owned()));
     }
 
     fn wait_for(what: &str, ms: u64, done: impl Fn() -> bool) {
