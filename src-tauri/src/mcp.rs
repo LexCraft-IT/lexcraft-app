@@ -114,7 +114,7 @@ impl Client {
             Client::ClaudeDesktop => "Claude (app da scrivania)",
             Client::ClaudeCode => "Claude Code",
             Client::Cursor => "Cursor",
-            Client::VsCode => "VS Code",
+            Client::VsCode => "VS Code (Copilot)",
             Client::Windsurf => "Windsurf",
             Client::Codex => "Codex",
             Client::Gemini => "Gemini CLI",
@@ -360,6 +360,15 @@ pub fn entry_for(entry: &Value, typed: bool) -> Value {
     entry
 }
 
+/// The sentence that hands Codex's TOML over: where the file is, and that a second copy breaks it.
+fn codex_toml_text(entry: &Value) -> String {
+    let file = if cfg!(windows) { "%USERPROFILE%\\.codex\\config.toml" } else { "~/.codex/config.toml" };
+    format!(
+        "aggiungi queste righe a {file} (se la sezione [mcp_servers.{ENTRY_NAME}] c'è già, sostituiscila: due copie impediscono a Codex di partire):\n\n{}",
+        codex_toml(entry)
+    )
+}
+
 /// Codex's entry in `~/.codex/config.toml`, for the lawyer to copy when the shell cannot run Codex's command. Each
 /// string written as a JSON string, which is a valid TOML basic string.
 pub fn codex_toml(entry: &Value) -> String {
@@ -441,7 +450,7 @@ fn seen(path: &Path) -> io::Result<Seen> {
     Ok(Seen { len: meta.len(), modified: meta.modified().ok() })
 }
 
-/// Reads Claude desktop's configuration, lets `edit` change `mcpServers` (returning whether it did), keeps a copy of
+/// Reads an application's JSON configuration, lets `edit` change its servers' section (`key`; returning whether it did), keeps a copy of
 /// the file as it was, and writes the result atomically. Only `mcpServers.lexcraft` is ever touched by the callers;
 /// every other key stays, in its order (serde_json's `preserve_order`), though the file is written with two-space
 /// indentation. A file it cannot parse is not touched.
@@ -849,7 +858,7 @@ struct Pending {
 fn why(error: &ConfigError, client: Client) -> String {
     let label = client.label();
     match error {
-        ConfigError::NoApp => format!("{label} non sembra installata su questo computer."),
+        ConfigError::NoApp => format!("Non trovo {label} su questo computer."),
         ConfigError::Unparsable => format!("Il file di configurazione di {label} non è leggibile come dovrebbe, e non l'ho toccato."),
         ConfigError::Symlink => format!("Il file di configurazione di {label} è un collegamento (un alias), e non lo seguo."),
         ConfigError::Changed => format!("Il file di configurazione di {label} è cambiato mentre lo leggevo, e non l'ho toccato."),
@@ -864,6 +873,7 @@ fn connected_text(client: Client) -> String {
         Client::ClaudeCode => "Claude Code è collegato al tuo Work. Apri una nuova sessione di Claude Code per usarlo.".into(),
         Client::Codex => "Codex è collegato al tuo Work. Apri una nuova sessione di Codex per usarlo.".into(),
         Client::Gemini => "Gemini CLI è collegato al tuo Work. Apri una nuova sessione di Gemini CLI per usarlo.".into(),
+        Client::VsCode => "VS Code è collegato al tuo Work. Chiudilo e riaprilo per usarlo.".into(),
         other => format!("{} è collegata al tuo Work. Chiudila e riaprila per usarla.", other.label()),
     }
 }
@@ -1139,7 +1149,7 @@ impl<H: Host> Mcp<H> {
                         note(&format!("{program_name} not found"));
                         let mut body = format!("Esegui questo comando in un terminale:\n\n{}", command_text(program_name, &args, cfg!(windows)));
                         if client == Client::Codex {
-                            body.push_str(&format!("\n\noppure aggiungi queste righe a ~/.codex/config.toml:\n\n{}", codex_toml(&entry)));
+                            body.push_str(&format!("\n\noppure {}", codex_toml_text(&entry)));
                         }
                         self.hand_over(connection, client, &format!("Non ho trovato {} su questo computer.", client.label()), &body);
                     }
@@ -1149,6 +1159,16 @@ impl<H: Host> Mcp<H> {
                         let _ = self.host.run(&program, &remove);
                         if self.host.run(&program, &args) {
                             self.host.tell(DIALOG_TITLE, &connected_text(client));
+                        } else if client == Client::Codex {
+                            // Codex installed by npm is a Node script: from an app opened by the Dock its `node` may not be
+                            // on the PATH. The connection stays, and the lawyer gets what to copy.
+                            note("codex mcp add failed: handed over");
+                            let body = format!(
+                                "Esegui questo comando in un terminale:\n\n{}\n\noppure {}",
+                                command_text(program_name, &args, cfg!(windows)),
+                                codex_toml_text(&entry)
+                            );
+                            self.hand_over(connection, client, "Il comando di Codex («codex mcp add») non è andato a buon fine.", &body);
                         } else {
                             note(&format!("{program_name} mcp add failed: revoked"));
                             self.give_up(connection, client, &format!("Il comando di {} («{program_name} mcp add») non è andato a buon fine.", client.label()));
@@ -2344,7 +2364,7 @@ mod tests {
         assert_eq!(value["servers"]["lexcraft-app"]["type"], "stdio");
         assert_eq!(value["servers"]["lexcraft-app"]["command"], "/app/node");
         assert!(value.get("mcpServers").is_none());
-        assert_eq!(rig.told(), ["VS Code è collegata al tuo Work. Chiudila e riaprila per usarla."]);
+        assert_eq!(rig.told(), ["VS Code è collegato al tuo Work. Chiudilo e riaprilo per usarlo."]);
     }
 
     #[test]
@@ -2356,7 +2376,7 @@ mod tests {
         rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
         assert!(!path.parent().unwrap().exists(), "no folder is made for an application that is not there");
         let text = fs::read_to_string(rig.data.join("mcp").join("cursor.txt")).unwrap();
-        assert!(text.contains("Cursor non sembra installata"));
+        assert!(text.contains("Non trovo Cursor su questo computer"));
         assert!(text.contains("\"lexcraft-app\""));
     }
 
@@ -2398,13 +2418,41 @@ mod tests {
         assert!(text.contains("Non ho trovato Codex"));
         assert!(text.contains("codex mcp add lexcraft-app --env"));
         assert!(text.contains("[mcp_servers.lexcraft-app]"));
+        assert!(text.contains("sostituiscila"));
         assert!(text.contains("command = \"/app/node\""));
         assert!(!text.contains(&fs::read_to_string(rig.data.join("mcp").join("token-codex")).unwrap()), "the token is not in the text");
     }
 
     #[test]
+    fn a_failed_codex_command_hands_the_entry_over_and_keeps_the_connection() {
+        let rig = rig();
+        *rig.world.codex.lock().unwrap() = Some(PathBuf::from("/usr/local/bin/codex"));
+        rig.world.run_ok.store(false, Ordering::SeqCst);
+        rig.connect(REQUEST, Client::Codex, Access::Full);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        assert_eq!(rig.sink.lines().len(), 1, "no revocation: the lawyer can still copy the entry");
+        let text = fs::read_to_string(rig.data.join("mcp").join("codex.txt")).unwrap();
+        assert!(text.contains("non è andato a buon fine"));
+        assert!(text.contains("[mcp_servers.lexcraft-app]"));
+        assert!(rig.data.join("mcp").join("token-codex").exists());
+    }
+
+    #[test]
     fn every_client_the_server_names_is_one_the_shell_knows() {
-        for client in Client::ALL {
+        // Exhaustive: a new variant left out of ALL fails to compile here first.
+        let position = |client: Client| match client {
+            Client::ClaudeDesktop => 0,
+            Client::ClaudeCode => 1,
+            Client::Cursor => 2,
+            Client::VsCode => 3,
+            Client::Windsurf => 4,
+            Client::Codex => 5,
+            Client::Gemini => 6,
+            Client::LmStudio => 7,
+            Client::Other => 8,
+        };
+        for (at, client) in Client::ALL.into_iter().enumerate() {
+            assert_eq!(position(client), at);
             assert_eq!(Client::parse(client.name()), Some(client));
         }
         assert_eq!(Client::parse("chatgpt"), None);
