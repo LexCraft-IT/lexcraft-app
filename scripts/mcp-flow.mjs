@@ -3,6 +3,8 @@
 // lexcraft-mcp's local entry from src-tauri/resources, run by the Node that runs this script (CI: the shipped one).
 // The script plays the shell (src-tauri/src/mcp.rs: the grant on the lawyer's yes, the token's file) and the AI
 // application (MCP over stdio), on a temporary data folder with a key made for the run. Invented data only.
+// With an MCP that has them (T214, T216), a norm read on the computer, through a stand-in for the scrapers' process
+// (no network), and a study dossier made and read.
 //   node scripts/mcp-flow.mjs [<resources folder>]        (after scripts/build-resources.mjs)
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -127,12 +129,36 @@ async function aiApplication(tokenFile, address) {
   return { mcp, asked, state, request, tool };
 }
 
+/** The scrapers' process, as far as the server sees it (src-tauri/src/scrapers.rs, `local_app.py`): its secret, two routes. */
+async function fakeScrapers() {
+  const secret = randomBytes(32).toString('base64url');
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      seen.push({ url: req.url, secret: req.headers['x-lexcraft-secret'] === secret, authorization: req.headers.authorization, body });
+      if (req.headers['x-lexcraft-secret'] !== secret) return void res.writeHead(401).end();
+      const send = (value) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+      if (req.url === '/parse_query') return send({ recognized: true, parsed: { act_type: 'codice civile', article: '2043' }, urn: 'urn:nir:stato:regio.decreto:1942-03-16;262~art2043' });
+      if (req.url === '/fetch_article_text') return send([{ article_text: 'Qualunque fatto doloso o colposo, che cagiona ad altri un danno ingiusto…', norma_data: { urn: 'urn:nir:stato:regio.decreto:1942-03-16;262~art2043' }, url: 'https://www.normattiva.it/' }]);
+      res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"not here"}');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { secret, seen, port: server.address().port, close: () => server.close() };
+}
+
 async function flow() {
   // The shell starts the server, and the window gets its session.
   const secret = randomBytes(32).toString('base64url');
   const server = launch(SERVER, { LEXCRAFT_DATA_DIR: dataDir, LEXCRAFT_WEB_DIR: webDir, LEXCRAFT_PORT: String(20000 + Math.floor(Math.random() * 30000)) });
   server.send(`key=${randomBytes(32).toString('hex')} launch=${secret}`);
   const port = Number((await server.line((text) => /^LEXCRAFT_READY port=(\d+) /.exec(text), 60_000))[1]);
+  // The shell's scrapers (here a stand-in) and the lawyer's choice: the sources read on the computer.
+  const scrapers = await fakeScrapers();
+  server.send(`scrapers port=${scrapers.port} secret=${scrapers.secret}`);
+  server.send('sources-mode=local');
   const session = await call(port, 'POST', '/__lexcraft/session', { authorization: `Bearer ${secret}` });
   const web = { cookie: session.json.cookies.map((c) => `${c.name}=${c.value}`).join('; '), 'x-visualex-client': 'web', origin: `http://127.0.0.1:${port}`, 'sec-fetch-site': 'same-origin' };
   const practice = (await call(port, 'POST', '/api/work/practices', web, { notes: 'Prova' })).json;
@@ -161,6 +187,27 @@ async function flow() {
   const changed = await ai.tool('work_modifica_pratica', { pratica: practice.code, versione: practice.version, dati: { notes: 'Dall’AI' } });
   check('it changes it', !changed.error && changed.json?.notes === 'Dall’AI', changed);
 
+  // The sources and the study dossiers, without the web (T214, T216): only with an MCP that has them.
+  if (tools.includes('lexcraft_leggi_norma')) {
+    const norm = await ai.tool('lexcraft_leggi_norma', { riferimento: 'art. 2043 c.c.' });
+    check('it reads a norm on the computer', !norm.error && norm.text.join('\n').includes('Qualunque fatto doloso o colposo'), norm);
+    const asked = scrapers.seen.map((s) => s.url);
+    check('through the scrapers, with their secret and never the profile\'s token', asked.includes('/parse_query') && asked.includes('/fetch_article_text')
+      && scrapers.seen.every((s) => s.secret && s.authorization === undefined), scrapers.seen.map(({ url, secret: ok, authorization }) => ({ url, ok, authorization })));
+  } else {
+    console.log('skip - the bundled MCP has no source tools yet: its pin is older than T214');
+  }
+  if (tools.includes('lexcraft_crea_dossier')) {
+    const made = await ai.tool('lexcraft_crea_dossier', { nome: '[PROVA] Responsabilità extracontrattuale', note: [{ testo: 'Una nota di prova.' }] });
+    check('it makes a study dossier', !made.error, made);
+    const listed = await ai.tool('lexcraft_elenca_dossier');
+    check('and finds it among the study dossiers', !listed.error && listed.text.join('\n').includes('[PROVA] Responsabilità extracontrattuale'), listed);
+    const practices = listed.text.join('\n').includes(practice.code);
+    check('where no practice ever shows', !practices, listed);
+  } else {
+    console.log('skip - the bundled MCP has no study dossiers yet: its pin is older than T216');
+  }
+
   const trash = { cosa: 'pratica', codice: practice.code, versione: changed.json?.version };
   const there = async () => (await call(port, 'GET', `/api/work/practices/${practice.code}`, { cookie: web.cookie })).status === 200;
   ai.state.answer = 'decline';
@@ -185,6 +232,9 @@ async function flow() {
   const reads = (await only.request('tools/list', {})).tools;
   check('a read-only application sees the reads alone', reads.length > 0 && reads.every((t) => t.annotations?.readOnlyHint === true), reads.map((t) => t.name));
   check('and reads', !(await only.tool('work_elenca_pratiche')).error, null);
+  if (tools.includes('lexcraft_leggi_norma')) {
+    check('the sources are reads: a read-only application has them', reads.some((t) => t.name === 'lexcraft_leggi_norma'), reads.map((t) => t.name));
+  }
 
   // The app closes: the AI application says to open it.
   server.child.stdin.end();
@@ -192,6 +242,7 @@ async function flow() {
   const closed = await only.tool('work_elenca_pratiche');
   check('with the app closed, the tool says to open LexCraft', closed.error && /LexCraft è chiusa/.test(closed.text[0]), closed);
   only.mcp.child.stdin.end();
+  scrapers.close();
 }
 
 try {
