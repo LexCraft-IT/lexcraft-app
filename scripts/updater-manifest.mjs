@@ -9,6 +9,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const RELEASES = 'https://github.com/LexCraft-IT/lexcraft-app/releases/download';
+/**
+ * The note in latest.json (the app's own prompt does not show it), and the release's first words (G-842: «Versione beta: fai spesso una
+ * copia con Esporta tutto»). It still says how each system's build is signed: on Windows not yet.
+ */
+export const NOTES = 'Versione beta: fai spesso una copia con Esporta tutto. Per macOS firmata e notarizzata da Apple, per Windows non ancora firmata.';
 const VERSION = /^\d{1,9}\.\d{1,9}\.\d{1,9}$/;
 
 /** The release asset names the workflow uploads: fixed per version, so the URL never comes from the build. */
@@ -46,7 +51,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const json = manifest({
     version,
     signatures: { 'darwin-aarch64': readFileSync(`${mac}.sig`, 'utf8'), 'windows-x86_64': readFileSync(`${windows}.sig`, 'utf8') },
-    notes: 'Build interna: per macOS firmata e notarizzata da Apple, per Windows non ancora firmata. Solo dati di prova.',
+    notes: NOTES,
     pubDate: new Date().toISOString(),
   });
   writeFileSync(out, `${JSON.stringify(json, null, 2)}\n`);

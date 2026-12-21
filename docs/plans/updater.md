@@ -185,7 +185,7 @@ The same instructions set the tag ruleset and the `updater` environment with its
 1. **lexcraft-app has no `main` yet.** The plan of M2 says `main` holds releases. The first release pull request
    (`develop → main`) creates it, with the same ruleset as `develop`.
 2. **The releases are public, because the repository is.** The code is already public. The release notes say
-   «build interna, non firmata: solo dati di prova» until the distributable build.
+   «Versione beta: fai spesso una copia con Esporta tutto», and how each system's build is signed (G-842).
 3. **Pre-releases are invisible to `latest`.** For the first test (step 4), N+1 is published as a normal release, since
    only the owners have the app. A channel for pre-releases can come later if it is needed.
 
