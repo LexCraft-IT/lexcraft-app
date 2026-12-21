@@ -59,7 +59,22 @@ const MAX_OWN_REVOKES: usize = 16;
 pub enum Client {
     ClaudeDesktop,
     ClaudeCode,
+    Cursor,
+    VsCode,
+    Windsurf,
+    Codex,
+    Gemini,
+    LmStudio,
     Other,
+}
+
+/// How an application's configuration is written (T214, D6): a JSON file the shell edits, under this key (VS Code's is
+/// `servers`, with a `type`); a command of its own (Claude Code, Codex); or the lawyer copies it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    Json { key: &'static str, typed: bool },
+    Command,
+    ByHand,
 }
 
 impl Client {
@@ -67,6 +82,12 @@ impl Client {
         match text {
             "claude-desktop" => Some(Client::ClaudeDesktop),
             "claude-code" => Some(Client::ClaudeCode),
+            "cursor" => Some(Client::Cursor),
+            "vscode" => Some(Client::VsCode),
+            "windsurf" => Some(Client::Windsurf),
+            "codex" => Some(Client::Codex),
+            "gemini" => Some(Client::Gemini),
+            "lm-studio" => Some(Client::LmStudio),
             "other" => Some(Client::Other),
             _ => None,
         }
@@ -77,16 +98,50 @@ impl Client {
         match self {
             Client::ClaudeDesktop => "claude-desktop",
             Client::ClaudeCode => "claude-code",
+            Client::Cursor => "cursor",
+            Client::VsCode => "vscode",
+            Client::Windsurf => "windsurf",
+            Client::Codex => "codex",
+            Client::Gemini => "gemini",
+            Client::LmStudio => "lm-studio",
             Client::Other => "other",
         }
     }
 
-    /// The three fixed names the dialog uses (spec section 5, step 2): never text from a line.
+    /// The fixed names the dialog uses (spec section 5, step 2): never text from a line.
     pub fn label(self) -> &'static str {
         match self {
             Client::ClaudeDesktop => "Claude (app da scrivania)",
             Client::ClaudeCode => "Claude Code",
+            Client::Cursor => "Cursor",
+            Client::VsCode => "VS Code",
+            Client::Windsurf => "Windsurf",
+            Client::Codex => "Codex",
+            Client::Gemini => "Gemini CLI",
+            Client::LmStudio => "LM Studio",
             Client::Other => "un'altra app AI",
+        }
+    }
+
+    /// Every application, for what is done to all of them (the text to copy deleted at launch).
+    pub const ALL: [Client; 9] = [
+        Client::ClaudeDesktop,
+        Client::ClaudeCode,
+        Client::Cursor,
+        Client::VsCode,
+        Client::Windsurf,
+        Client::Codex,
+        Client::Gemini,
+        Client::LmStudio,
+        Client::Other,
+    ];
+
+    pub fn writer(self) -> Writer {
+        match self {
+            Client::ClaudeDesktop | Client::Cursor | Client::Windsurf | Client::Gemini | Client::LmStudio => Writer::Json { key: "mcpServers", typed: false },
+            Client::VsCode => Writer::Json { key: "servers", typed: true },
+            Client::ClaudeCode | Client::Codex => Writer::Command,
+            Client::Other => Writer::ByHand,
         }
     }
 }
@@ -294,6 +349,30 @@ pub fn entry_value(launcher: &Launcher, token_file: &Path, address: &str) -> Opt
     }))
 }
 
+/// The entry as an application reads it: VS Code's names its transport.
+pub fn entry_for(entry: &Value, typed: bool) -> Value {
+    let mut entry = entry.clone();
+    if typed {
+        if let Value::Object(map) = &mut entry {
+            map.insert("type".into(), Value::String("stdio".into()));
+        }
+    }
+    entry
+}
+
+/// Codex's entry in `~/.codex/config.toml`, for the lawyer to copy when the shell cannot run Codex's command. Each
+/// string written as a JSON string, which is a valid TOML basic string.
+pub fn codex_toml(entry: &Value) -> String {
+    let string = |value: Option<&Value>| serde_json::to_string(value.and_then(Value::as_str).unwrap_or_default()).unwrap_or_default();
+    let args = entry.get("args").and_then(Value::as_array).map(|args| args.iter().map(|a| string(Some(a))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let env = entry
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|env| env.iter().map(|(k, v)| format!("{k} = {}", string(Some(v)))).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    format!("[mcp_servers.{ENTRY_NAME}]\ncommand = {}\nargs = [{args}]\nenv = {{ {env} }}", string(entry.get("command")))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
     /// The application's folder is not there: it is not installed.
@@ -366,7 +445,7 @@ fn seen(path: &Path) -> io::Result<Seen> {
 /// the file as it was, and writes the result atomically. Only `mcpServers.lexcraft` is ever touched by the callers;
 /// every other key stays, in its order (serde_json's `preserve_order`), though the file is written with two-space
 /// indentation. A file it cannot parse is not touched.
-fn edit_config(path: &Path, create: bool, edit: impl FnOnce(&mut Map<String, Value>) -> bool) -> Result<(), ConfigError> {
+fn edit_config(path: &Path, key: &str, create: bool, edit: impl FnOnce(&mut Map<String, Value>) -> bool) -> Result<(), ConfigError> {
     let folder = path.parent().ok_or(ConfigError::Io(io::ErrorKind::InvalidInput))?;
     if !folder.is_dir() {
         return if create { Err(ConfigError::NoApp) } else { Ok(()) };
@@ -393,13 +472,13 @@ fn edit_config(path: &Path, create: bool, edit: impl FnOnce(&mut Map<String, Val
         }
     };
     let Value::Object(root_map) = &mut root else { return Err(ConfigError::Unparsable) };
-    if !root_map.contains_key("mcpServers") {
+    if !root_map.contains_key(key) {
         if !create {
             return Ok(());
         }
-        root_map.insert("mcpServers".into(), Value::Object(Map::new()));
+        root_map.insert(key.into(), Value::Object(Map::new()));
     }
-    let Some(Value::Object(servers)) = root_map.get_mut("mcpServers") else { return Err(ConfigError::Unparsable) };
+    let Some(Value::Object(servers)) = root_map.get_mut(key) else { return Err(ConfigError::Unparsable) };
     if !edit(servers) {
         return Ok(());
     }
@@ -436,7 +515,12 @@ fn remove_old(servers: &mut Map<String, Value>) -> bool {
 /// Adds or replaces `mcpServers.lexcraft-app`, and takes out the app's own entry under the old name; creates
 /// `{ "mcpServers": {…} }` when the file is not there yet.
 pub fn write_entry(path: &Path, entry: &Value) -> Result<(), ConfigError> {
-    edit_config(path, true, |servers| {
+    write_entry_in(path, "mcpServers", entry)
+}
+
+/// As `write_entry`, under another key (VS Code's `servers`).
+pub fn write_entry_in(path: &Path, key: &str, entry: &Value) -> Result<(), ConfigError> {
+    edit_config(path, key, true, |servers| {
         remove_old(servers);
         servers.insert(ENTRY_NAME.into(), entry.clone());
         true
@@ -446,7 +530,12 @@ pub fn write_entry(path: &Path, entry: &Value) -> Result<(), ConfigError> {
 /// Takes `mcpServers.lexcraft-app` out, and the app's own entry under the old name; nothing to do (and nothing
 /// written) when the file or the entries are not there.
 pub fn remove_entry(path: &Path) -> Result<(), ConfigError> {
-    edit_config(path, false, |servers| {
+    remove_entry_in(path, "mcpServers")
+}
+
+/// As `remove_entry`, under another key.
+pub fn remove_entry_in(path: &Path, key: &str) -> Result<(), ConfigError> {
+    edit_config(path, key, false, |servers| {
         let old = remove_old(servers);
         servers.shift_remove(ENTRY_NAME).is_some() || old
     })
@@ -478,6 +567,31 @@ pub fn code_add_args(launcher: &Launcher, token_file: &Path, address: &str) -> O
     )
 }
 
+/// Codex's `mcp add lexcraft-app --env … --env … -- <node> <script>`, as a list of arguments.
+pub fn codex_add_args(launcher: &Launcher, token_file: &Path, address: &str) -> Option<Vec<String>> {
+    Some(
+        [
+            "mcp",
+            "add",
+            ENTRY_NAME,
+            "--env",
+            &format!("LEXCRAFT_MCP_TOKEN_FILE={}", token_file.to_str()?),
+            "--env",
+            &format!("LEXCRAFT_MCP_ADDRESS={address}"),
+            "--",
+            launcher.node.to_str()?,
+            launcher.script.to_str()?,
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    )
+}
+
+/// Codex's `mcp remove lexcraft-app`.
+pub fn codex_remove_args() -> Vec<String> {
+    ["mcp", "remove", ENTRY_NAME].map(str::to_owned).to_vec()
+}
+
 /// `mcp remove --scope user lexcraft-app`.
 pub fn code_remove_args() -> Vec<String> {
     ["mcp", "remove", "--scope", "user", ENTRY_NAME].map(str::to_owned).to_vec()
@@ -499,14 +613,24 @@ fn quote(arg: &str, windows: bool) -> String {
 
 /// The command the lawyer can copy when the shell cannot run Claude Code's.
 pub fn code_command_text(args: &[String], windows: bool) -> String {
-    std::iter::once("claude".to_owned()).chain(args.iter().map(|arg| quote(arg, windows))).collect::<Vec<_>>().join(" ")
+    command_text("claude", args, windows)
+}
+
+/// A command the lawyer can copy, the program first.
+pub fn command_text(program: &str, args: &[String], windows: bool) -> String {
+    std::iter::once(program.to_owned()).chain(args.iter().map(|arg| quote(arg, windows))).collect::<Vec<_>>().join(" ")
 }
 
 /// `claude` in these folders, in order: the executable file of that name that `trusted` accepts (on Windows only
 /// `claude.exe`: a `.cmd` is never run, a batch file reads its arguments through the command interpreter).
 pub fn find_in(dirs: impl IntoIterator<Item = PathBuf>, windows: bool, trusted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let name = if windows { "claude.exe" } else { "claude" };
-    dirs.into_iter().map(|dir| dir.join(name)).find(|candidate| is_executable(candidate) && trusted(candidate))
+    find_program_in(dirs, "claude", windows, trusted)
+}
+
+/// As `find_in`, for another program's name.
+pub fn find_program_in(dirs: impl IntoIterator<Item = PathBuf>, program: &str, windows: bool, trusted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let name = if windows { format!("{program}.exe") } else { program.to_owned() };
+    dirs.into_iter().map(|dir| dir.join(&name)).find(|candidate| is_executable(candidate) && trusted(candidate))
 }
 
 /// Whether a program the shell is about to run with a connection's address is one only the user (or root) could have
@@ -581,10 +705,11 @@ pub trait Host: Send + Sync + 'static {
     fn tell(&self, title: &str, text: &str);
     /// Shows a file in the system's file manager.
     fn reveal(&self, path: &Path);
-    /// Claude desktop's configuration file.
-    fn desktop_config(&self) -> Option<PathBuf>;
-    /// Claude Code's executable, if there is one.
-    fn find_claude(&self) -> Option<PathBuf>;
+    /// The configuration file of an application the shell edits (`Writer::Json`); its folder is there only when the
+    /// application is installed.
+    fn config_file(&self, client: Client) -> Option<PathBuf>;
+    /// An application's own command (`claude`, `codex`), if there is one the shell may run.
+    fn find_program(&self, program: &str) -> Option<PathBuf>;
     /// Runs it; true on success.
     fn run(&self, program: &Path, args: &[String]) -> bool;
 }
@@ -665,18 +790,29 @@ impl Host for TauriHost {
         let _ = self.handle.opener().reveal_item_in_dir(path);
     }
 
-    fn desktop_config(&self) -> Option<PathBuf> {
+    fn config_file(&self, client: Client) -> Option<PathBuf> {
         use tauri::Manager;
-        // ~/Library/Application Support on macOS, %APPDATA% on Windows.
-        Some(self.handle.path().data_dir().ok()?.join("Claude").join("claude_desktop_config.json"))
+        // ~/Library/Application Support on macOS, %APPDATA% on Windows; the others in the home folder on both. Read on
+        // each application's documentation on 21 December 2026 (T214).
+        let data = || self.handle.path().data_dir().ok();
+        let home = || self.handle.path().home_dir().ok();
+        Some(match client {
+            Client::ClaudeDesktop => data()?.join("Claude").join("claude_desktop_config.json"),
+            Client::VsCode => data()?.join("Code").join("User").join("mcp.json"),
+            Client::Cursor => home()?.join(".cursor").join("mcp.json"),
+            Client::Windsurf => home()?.join(".codeium").join("windsurf").join("mcp_config.json"),
+            Client::Gemini => home()?.join(".gemini").join("settings.json"),
+            Client::LmStudio => home()?.join(".lmstudio").join("mcp.json"),
+            Client::ClaudeCode | Client::Codex | Client::Other => return None,
+        })
     }
 
-    fn find_claude(&self) -> Option<PathBuf> {
+    fn find_program(&self, program: &str) -> Option<PathBuf> {
         use tauri::Manager;
-        // An app opened from the Dock or Explorer has a short PATH: the usual places of Claude Code's installers too.
+        // An app opened from the Dock or Explorer has a short PATH: the usual places of the installers too.
         let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
         if let Ok(home) = self.handle.path().home_dir() {
-            dirs.extend([home.join(".local").join("bin"), home.join(".claude").join("local")]);
+            dirs.extend([home.join(".local").join("bin"), home.join(".claude").join("local"), home.join(".npm-global").join("bin")]);
         }
         if cfg!(not(windows)) {
             dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
@@ -690,7 +826,7 @@ impl Host for TauriHost {
         };
         #[cfg(not(unix))]
         let trusted = |_: &Path| true;
-        find_in(dirs.into_iter().filter(|dir| dir.is_absolute()), cfg!(windows), trusted)
+        find_program_in(dirs.into_iter().filter(|dir| dir.is_absolute()), program, cfg!(windows), trusted)
     }
 
     fn run(&self, program: &Path, args: &[String]) -> bool {
@@ -710,13 +846,25 @@ struct Pending {
 }
 
 /// Why Claude desktop's configuration could not be written, in words for the lawyer.
-fn why(error: &ConfigError) -> &'static str {
+fn why(error: &ConfigError, client: Client) -> String {
+    let label = client.label();
     match error {
-        ConfigError::NoApp => "Claude (app da scrivania) non sembra installata su questo computer.",
-        ConfigError::Unparsable => "Il file di configurazione di Claude (app da scrivania) non è leggibile come dovrebbe, e non l'ho toccato.",
-        ConfigError::Symlink => "Il file di configurazione di Claude (app da scrivania) è un collegamento (un alias), e non lo seguo.",
-        ConfigError::Changed => "Il file di configurazione di Claude (app da scrivania) è cambiato mentre lo leggevo, e non l'ho toccato.",
-        ConfigError::Io(_) => "Non sono riuscito a scrivere il file di configurazione di Claude (app da scrivania).",
+        ConfigError::NoApp => format!("{label} non sembra installata su questo computer."),
+        ConfigError::Unparsable => format!("Il file di configurazione di {label} non è leggibile come dovrebbe, e non l'ho toccato."),
+        ConfigError::Symlink => format!("Il file di configurazione di {label} è un collegamento (un alias), e non lo seguo."),
+        ConfigError::Changed => format!("Il file di configurazione di {label} è cambiato mentre lo leggevo, e non l'ho toccato."),
+        ConfigError::Io(_) => format!("Non sono riuscito a scrivere il file di configurazione di {label}."),
+    }
+}
+
+/// What the lawyer is told once an application's configuration is written: when it starts using it.
+fn connected_text(client: Client) -> String {
+    match client {
+        Client::ClaudeDesktop => "Claude (app da scrivania) è collegata al tuo Work. Chiudila e riaprila per usarla.".into(),
+        Client::ClaudeCode => "Claude Code è collegato al tuo Work. Apri una nuova sessione di Claude Code per usarlo.".into(),
+        Client::Codex => "Codex è collegato al tuo Work. Apri una nuova sessione di Codex per usarlo.".into(),
+        Client::Gemini => "Gemini CLI è collegato al tuo Work. Apri una nuova sessione di Gemini CLI per usarlo.".into(),
+        other => format!("{} è collegata al tuo Work. Chiudila e riaprila per usarla.", other.label()),
     }
 }
 
@@ -783,7 +931,7 @@ impl<H: Host> Mcp<H> {
             hasty: HASTY,
         };
         // The text to copy is for one use: the next launch deletes what an earlier one left.
-        for client in [Client::ClaudeDesktop, Client::ClaudeCode, Client::Other] {
+        for client in Client::ALL {
             let _ = fs::remove_file(mcp.hand_over_path(client));
         }
         Arc::new(mcp)
@@ -957,50 +1105,58 @@ impl<H: Host> Mcp<H> {
             return;
         };
         let _one_writer = lock(&self.writing);
-        match client {
-            Client::ClaudeDesktop => {
-                let outcome = match self.host.desktop_config() {
-                    Some(path) => write_entry(&path, &entry),
+        match client.writer() {
+            Writer::Json { key, typed } => {
+                let entry = entry_for(&entry, typed);
+                let outcome = match self.host.config_file(client) {
+                    Some(path) => write_entry_in(&path, key, &entry),
                     None => Err(ConfigError::NoApp),
                 };
                 match outcome {
-                    Ok(()) => self.host.tell(DIALOG_TITLE, "Claude (app da scrivania) è collegata al tuo Work. Chiudila e riaprila per usarla."),
+                    Ok(()) => self.host.tell(DIALOG_TITLE, &connected_text(client)),
                     Err(error) => {
-                        note(&format!("claude desktop's configuration not written ({})", kind(&error)));
+                        note(&format!("{}'s configuration not written ({})", client.name(), kind(&error)));
                         let body = format!(
-                            "Nel file di configurazione di Claude (app da scrivania), dentro \"mcpServers\", aggiungi questa voce:\n\n{}",
+                            "Nel file di configurazione di {}, dentro \"{key}\", aggiungi questa voce:\n\n{}",
+                            client.label(),
                             snippet(&entry)
                         );
-                        self.hand_over(connection, client, why(&error), &body);
+                        self.hand_over(connection, client, &why(&error, client), &body);
                     }
                 }
             }
-            Client::ClaudeCode => {
-                let args = self.launcher.as_ref().and_then(|launcher| code_add_args(launcher, &token_file, address));
+            Writer::Command => {
+                let (program_name, args, remove) = match client {
+                    Client::Codex => ("codex", self.launcher.as_ref().and_then(|launcher| codex_add_args(launcher, &token_file, address)), codex_remove_args()),
+                    _ => ("claude", self.launcher.as_ref().and_then(|launcher| code_add_args(launcher, &token_file, address)), code_remove_args()),
+                };
                 let Some(args) = args else {
-                    self.give_up(connection, client, "Non sono riuscito a preparare il comando di Claude Code.");
+                    self.give_up(connection, client, &format!("Non sono riuscito a preparare il comando di {}.", client.label()));
                     return;
                 };
-                match self.host.find_claude() {
+                match self.host.find_program(program_name) {
                     None => {
-                        note("claude code not found");
-                        let body = format!("Esegui questo comando in un terminale:\n\n{}", code_command_text(&args, cfg!(windows)));
-                        self.hand_over(connection, client, "Non ho trovato Claude Code su questo computer.", &body);
+                        note(&format!("{program_name} not found"));
+                        let mut body = format!("Esegui questo comando in un terminale:\n\n{}", command_text(program_name, &args, cfg!(windows)));
+                        if client == Client::Codex {
+                            body.push_str(&format!("\n\noppure aggiungi queste righe a ~/.codex/config.toml:\n\n{}", codex_toml(&entry)));
+                        }
+                        self.hand_over(connection, client, &format!("Non ho trovato {} su questo computer.", client.label()), &body);
                     }
                     Some(program) => {
                         // An older entry would make `add` fail: out of the way first, whatever the answer. The entry under
                         // the old name (`lexcraft`, before T170) is left: nothing here can tell it is this app's.
-                        let _ = self.host.run(&program, &code_remove_args());
+                        let _ = self.host.run(&program, &remove);
                         if self.host.run(&program, &args) {
-                            self.host.tell(DIALOG_TITLE, "Claude Code è collegato al tuo Work. Apri una nuova sessione di Claude Code per usarlo.");
+                            self.host.tell(DIALOG_TITLE, &connected_text(client));
                         } else {
-                            note("claude mcp add failed: revoked");
-                            self.give_up(connection, client, "Il comando di Claude Code («claude mcp add») non è andato a buon fine.");
+                            note(&format!("{program_name} mcp add failed: revoked"));
+                            self.give_up(connection, client, &format!("Il comando di {} («{program_name} mcp add») non è andato a buon fine.", client.label()));
                         }
                     }
                 }
             }
-            Client::Other => {
+            Writer::ByHand => {
                 let body = format!("Nella configurazione della tua app AI, tra i server MCP (di solito \"mcpServers\"), aggiungi questa voce:\n\n{}", snippet(&entry));
                 self.hand_over(connection, client, "Per un'altra app AI la voce va aggiunta a mano.", &body);
             }
@@ -1086,36 +1242,43 @@ impl<H: Host> Mcp<H> {
             }
         }
         let _one_writer = lock(&self.writing);
-        match client {
-            Client::ClaudeDesktop => {
-                let outcome = self.host.desktop_config().map_or(Ok(()), |path| remove_entry(&path));
+        match client.writer() {
+            Writer::Json { key, .. } => {
+                let outcome = self.host.config_file(client).map_or(Ok(()), |path| remove_entry_in(&path, key));
                 if let Err(error) = outcome {
-                    note(&format!("claude desktop's entry not removed ({})", kind(&error)));
+                    note(&format!("{}'s entry not removed ({})", client.name(), kind(&error)));
                     self.host.tell(
                         DIALOG_TITLE,
                         &format!(
-                            "Il collegamento di Claude (app da scrivania) è revocato e non funziona più, ma non sono riuscito a togliere la voce \"{ENTRY_NAME}\" \
-                             dal suo file di configurazione: puoi toglierla a mano da \"mcpServers\"."
+                            "Il collegamento di {} è revocato e non funziona più, ma non sono riuscito a togliere la voce \"{ENTRY_NAME}\" \
+                             dal suo file di configurazione: puoi toglierla a mano da \"{key}\".",
+                            client.label()
                         ),
                     );
                 }
             }
-            Client::ClaudeCode => match self.host.find_claude() {
-                Some(program) => {
-                    // A failure here most often means the entry was not there any more: the token is dead anyway.
-                    if !self.host.run(&program, &code_remove_args()) {
-                        note("claude mcp remove did not succeed");
+            Writer::Command => {
+                let (program_name, remove) = if client == Client::Codex { ("codex", codex_remove_args()) } else { ("claude", code_remove_args()) };
+                match self.host.find_program(program_name) {
+                    Some(program) => {
+                        // A failure here most often means the entry was not there any more: the token is dead anyway.
+                        if !self.host.run(&program, &remove) {
+                            note(&format!("{program_name} mcp remove did not succeed"));
+                        }
                     }
-                }
-                None => self.host.tell(
-                    DIALOG_TITLE,
-                    &format!(
-                        "Il collegamento di Claude Code è revocato e non funziona più, ma non ho trovato Claude Code per togliere la voce: \
-                         puoi farlo con «claude mcp remove --scope user {ENTRY_NAME}»."
+                    None => self.host.tell(
+                        DIALOG_TITLE,
+                        &format!(
+                            "Il collegamento di {} è revocato e non funziona più, ma non ho trovato {} per togliere la voce: \
+                             puoi farlo con «{}».",
+                            client.label(),
+                            client.label(),
+                            command_text(program_name, &remove, cfg!(windows))
+                        ),
                     ),
-                ),
-            },
-            Client::Other => {}
+                }
+            }
+            Writer::ByHand => {}
         }
     }
 }
@@ -1627,7 +1790,10 @@ mod tests {
         told: Mutex<Vec<String>>,
         revealed: Mutex<Vec<PathBuf>>,
         config: Mutex<Option<PathBuf>>,
+        /// The configuration files of the other applications (T214), by the server's name.
+        configs: Mutex<std::collections::HashMap<&'static str, PathBuf>>,
         claude: Mutex<Option<PathBuf>>,
+        codex: Mutex<Option<PathBuf>>,
         runs: Mutex<Vec<Vec<String>>>,
         run_ok: AtomicBool,
         hasty: AtomicBool,
@@ -1664,11 +1830,18 @@ mod tests {
         fn reveal(&self, path: &Path) {
             self.0.revealed.lock().unwrap().push(path.to_owned());
         }
-        fn desktop_config(&self) -> Option<PathBuf> {
-            self.0.config.lock().unwrap().clone()
+        fn config_file(&self, client: Client) -> Option<PathBuf> {
+            if client == Client::ClaudeDesktop {
+                return self.0.config.lock().unwrap().clone();
+            }
+            self.0.configs.lock().unwrap().get(client.name()).cloned()
         }
-        fn find_claude(&self) -> Option<PathBuf> {
-            self.0.claude.lock().unwrap().clone()
+        fn find_program(&self, program: &str) -> Option<PathBuf> {
+            match program {
+                "claude" => self.0.claude.lock().unwrap().clone(),
+                "codex" => self.0.codex.lock().unwrap().clone(),
+                _ => None,
+            }
         }
         fn run(&self, _program: &Path, args: &[String]) -> bool {
             self.0.runs.lock().unwrap().push(args.to_vec());
@@ -2121,5 +2294,119 @@ mod tests {
         loose.process(Event::Connect { request: REQUEST.into(), client: Client::Other, access: Access::Full });
         assert_eq!(rig.world.asked.load(Ordering::SeqCst), 0);
         assert!(lock(&loose.pending).is_empty());
+    }
+
+    // ---- every AI application the shell configures (T214, D6) ----
+
+    /// An application whose folder is there (installed), its configuration file not yet.
+    fn installed(rig: &Rig, client: Client, folder: &str, file: &str) -> PathBuf {
+        let dir = rig.data.parent().unwrap().join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        rig.world.configs.lock().unwrap().insert(client.name(), path.clone());
+        path
+    }
+
+    #[test]
+    fn writes_cursor_windsurf_gemini_and_lm_studio_under_mcp_servers_keeping_the_rest() {
+        for (client, folder, file) in [
+            (Client::Cursor, ".cursor", "mcp.json"),
+            (Client::Windsurf, "windsurf", "mcp_config.json"),
+            (Client::Gemini, ".gemini", "settings.json"),
+            (Client::LmStudio, ".lmstudio", "mcp.json"),
+        ] {
+            let rig = rig();
+            let path = installed(&rig, client, folder, file);
+            fs::write(&path, r#"{"theme":"dark","mcpServers":{"other":{"command":"x"}}}"#).unwrap();
+            rig.connect(REQUEST, client, Access::Full);
+            rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+            let value = read_json(&path);
+            assert_eq!(value["theme"], "dark", "{client:?}: the rest of the file stays");
+            assert_eq!(value["mcpServers"]["other"]["command"], "x");
+            assert_eq!(value["mcpServers"]["lexcraft-app"]["command"], "/app/node", "{client:?}");
+            assert!(value["mcpServers"]["lexcraft-app"].get("type").is_none());
+            assert!(rig.told()[0].contains("collegat"), "{client:?}: {:?}", rig.told());
+            // Revoked: the entry goes, the rest stays.
+            rig.mcp.process(Event::Revoked { connection: CONNECTION.into(), client });
+            let value = read_json(&path);
+            assert!(value["mcpServers"].get("lexcraft-app").is_none(), "{client:?}");
+            assert_eq!(value["mcpServers"]["other"]["command"], "x");
+        }
+    }
+
+    #[test]
+    fn writes_vs_code_under_servers_with_its_transport() {
+        let rig = rig();
+        let path = installed(&rig, Client::VsCode, "Code-User", "mcp.json");
+        rig.connect(REQUEST, Client::VsCode, Access::Read);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        let value = read_json(&path);
+        assert_eq!(value["servers"]["lexcraft-app"]["type"], "stdio");
+        assert_eq!(value["servers"]["lexcraft-app"]["command"], "/app/node");
+        assert!(value.get("mcpServers").is_none());
+        assert_eq!(rig.told(), ["VS Code è collegata al tuo Work. Chiudila e riaprila per usarla."]);
+    }
+
+    #[test]
+    fn an_application_that_is_not_installed_gets_the_entry_to_copy_and_nothing_is_created() {
+        let rig = rig();
+        let path = rig.data.parent().unwrap().join(".cursor").join("mcp.json");
+        rig.world.configs.lock().unwrap().insert("cursor", path.clone());
+        rig.connect(REQUEST, Client::Cursor, Access::Full);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        assert!(!path.parent().unwrap().exists(), "no folder is made for an application that is not there");
+        let text = fs::read_to_string(rig.data.join("mcp").join("cursor.txt")).unwrap();
+        assert!(text.contains("Cursor non sembra installata"));
+        assert!(text.contains("\"lexcraft-app\""));
+    }
+
+    #[test]
+    fn connects_codex_with_its_own_command_and_takes_it_out_on_revocation() {
+        let rig = rig();
+        *rig.world.codex.lock().unwrap() = Some(PathBuf::from("/usr/local/bin/codex"));
+        rig.connect(REQUEST, Client::Codex, Access::Full);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        let runs = rig.world.runs.lock().unwrap().clone();
+        let token_file = rig.data.join("mcp").join("token-codex");
+        assert_eq!(runs[0], ["mcp", "remove", "lexcraft-app"]);
+        assert_eq!(
+            runs[1],
+            [
+                "mcp".to_owned(),
+                "add".into(),
+                "lexcraft-app".into(),
+                "--env".into(),
+                format!("LEXCRAFT_MCP_TOKEN_FILE={}", token_file.to_str().unwrap()),
+                "--env".into(),
+                "LEXCRAFT_MCP_ADDRESS=/data/mcp.sock".into(),
+                "--".into(),
+                "/app/node".into(),
+                rig.data.parent().unwrap().join("lexcraft-mcp-local.mjs").to_str().unwrap().into(),
+            ]
+        );
+        assert_eq!(rig.told(), ["Codex è collegato al tuo Work. Apri una nuova sessione di Codex per usarlo."]);
+        rig.mcp.process(Event::Revoked { connection: CONNECTION.into(), client: Client::Codex });
+        assert_eq!(rig.world.runs.lock().unwrap().last().unwrap(), &["mcp", "remove", "lexcraft-app"]);
+    }
+
+    #[test]
+    fn without_codex_the_lawyer_gets_the_command_and_the_toml_to_copy() {
+        let rig = rig();
+        rig.connect(REQUEST, Client::Codex, Access::Full);
+        rig.grant(REQUEST, CONNECTION, "/data/mcp.sock");
+        let text = fs::read_to_string(rig.data.join("mcp").join("codex.txt")).unwrap();
+        assert!(text.contains("Non ho trovato Codex"));
+        assert!(text.contains("codex mcp add lexcraft-app --env"));
+        assert!(text.contains("[mcp_servers.lexcraft-app]"));
+        assert!(text.contains("command = \"/app/node\""));
+        assert!(!text.contains(&fs::read_to_string(rig.data.join("mcp").join("token-codex")).unwrap()), "the token is not in the text");
+    }
+
+    #[test]
+    fn every_client_the_server_names_is_one_the_shell_knows() {
+        for client in Client::ALL {
+            assert_eq!(Client::parse(client.name()), Some(client));
+        }
+        assert_eq!(Client::parse("chatgpt"), None);
     }
 }
