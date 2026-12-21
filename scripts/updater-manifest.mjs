@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 export const RELEASES = 'https://github.com/LexCraft-IT/lexcraft-app/releases/download';
 /**
- * The note the app shows when it offers an update, and the release's first words (G-842: «Versione beta: fai spesso una
+ * The note in latest.json (the app's own prompt does not show it), and the release's first words (G-842: «Versione beta: fai spesso una
  * copia con Esporta tutto»). It still says how each system's build is signed: on Windows not yet.
  */
 export const NOTES = 'Versione beta: fai spesso una copia con Esporta tutto. Per macOS firmata e notarizzata da Apple, per Windows non ancora firmata.';
