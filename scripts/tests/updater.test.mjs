@@ -37,6 +37,13 @@ test('Windows installs passively; the base config makes no update archives', () 
   assert.notEqual(conf.bundle.createUpdaterArtifacts, true);
 });
 
+test('the builds carry the online origin the guard checked against its own discovery', () => {
+  assert.match(jobs.guard, /ORIGIN: https:\/\/app\.lexcraft\.it\n/);
+  assert.match(jobs.guard, /\[ "\$\{issuer%\/\}" = "\$ORIGIN" \]/);
+  assert.match(jobs.build, /LEXCRAFT_ONLINE_ORIGIN: \$\{\{ needs\.guard\.outputs\.origin \}\}/);
+  assert.doesNotMatch(workflow, /vars\.LEXCRAFT_ONLINE_ORIGIN/);
+});
+
 test('the release workflow runs on a version tag and nothing else', () => {
   assert.match(workflow, /\non:\n {2}push:\n {4}tags: \['v\*\.\*\.\*'\]\n\npermissions:\n {2}contents: read\n/);
   for (const trigger of ['pull_request', 'workflow_dispatch', 'workflow_run', 'schedule', 'branches:']) {
