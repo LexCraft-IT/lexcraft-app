@@ -71,13 +71,13 @@ someone who does not change it. The protection lies in the repository's settings
 The guard job then catches mistakes. It refuses unless:
 - the tag's commit is a commit of `main` itself (first parent), not one of a branch merged into it;
 - the tag equals the version in `tauri.conf.json`, `Cargo.toml` and `package.json`;
-- `vars.LEXCRAFT_ONLINE_ORIGIN` is an https origin;
+- the online origin, written in the guard, is https and is the issuer that its own OAuth discovery declares (the app
+  refuses the sign-in otherwise, as 0.4.3 did);
 - the public key is set.
 
 **Build, without the key.** One job per system: `macos-latest` for aarch64, `windows-latest` for x64.
-- They do what CI does, then run `npx tauri build --ci -- --locked` with `LEXCRAFT_UPDATES=1` and the origin from the
-  repository variable. The address is not written in the repository. The binaries carry it, and the releases are
-  public (§6), so anyone who downloads one can read it: the origin is the one Funnel already exposes to the internet.
+- They do what CI does, then run `npx tauri build --ci -- --locked` with `LEXCRAFT_UPDATES=1` and the origin from
+  the guard's output, `https://app.lexcraft.it`, the site's public address.
 - The update archive:
   - on macOS, the `.app` in a `tar.gz`, as the updater reads it;
   - on Windows, the NSIS installer itself.

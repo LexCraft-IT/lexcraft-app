@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+      origin: ${{ steps.version.outputs.origin }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +36,8 @@ jobs:
       - id: version
         shell: bash
         env:
-          ORIGIN: ${{ vars.LEXCRAFT_ONLINE_ORIGIN }}
+          # LexCraft online, as every build carries it: it must be the issuer its own discovery declares.
+          ORIGIN: https://app.lexcraft.it
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -52,9 +54,13 @@ jobs:
           for found in "$conf" "$pkg" "$cargo"; do
             [ "$found" = "$version" ] || { echo "version $found in the app, $version in the tag"; exit 1; }
           done
-          [[ "$ORIGIN" =~ ^https://[a-z0-9.-]+$ ]] || { echo "the repository variable LEXCRAFT_ONLINE_ORIGIN is not an https origin"; exit 1; }
+          [[ "$ORIGIN" =~ ^https://[a-z0-9.-]+$ ]] || { echo "ORIGIN is not an https origin"; exit 1; }
+          # The app refuses a sign-in whose issuer is not its origin (oauth.rs, parse_discovery): 0.4.3 shipped with an old one.
+          issuer=$(curl -fsS --retry 3 --max-time 20 "$ORIGIN/.well-known/oauth-authorization-server" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).issuer")
+          [ "${issuer%/}" = "$ORIGIN" ] || { echo "the online server's issuer is $issuer, the build's origin is $ORIGIN"; exit 1; }
           node -e "if (!require('./src-tauri/tauri.conf.json').plugins.updater.pubkey) { console.error('no updater public key'); process.exit(1) }"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "origin=$ORIGIN" >> "$GITHUB_OUTPUT"
 
   web:
     name: Web build
@@ -117,7 +123,7 @@ jobs:
         run: npx tauri build --ci -- --locked
         env:
           LEXCRAFT_UPDATES: '1'
-          LEXCRAFT_ONLINE_ORIGIN: ${{ vars.LEXCRAFT_ONLINE_ORIGIN }}
+          LEXCRAFT_ONLINE_ORIGIN: ${{ needs.guard.outputs.origin }}
       - name: The local server's flow, with the Node of the built app (macOS)
         if: runner.os == 'macOS'
         shell: bash
