@@ -333,5 +333,5 @@ jobs:
         run: |
           gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "LexCraft ${VERSION}" \
-            --notes "Build interna: per macOS firmata e notarizzata da Apple, per Windows non ancora firmata. Solo dati di prova. Si aggiorna da sola dalle versioni precedenti." \
+            --notes "Versione beta: fai spesso una copia con Esporta tutto. Per macOS firmata e notarizzata da Apple, per Windows non ancora firmata. Si aggiorna da sola dalle versioni precedenti." \
             dist/*

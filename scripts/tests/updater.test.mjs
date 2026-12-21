@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RELEASES, assetNames, manifest } from '../updater-manifest.mjs';
+import { NOTES, RELEASES, assetNames, manifest } from '../updater-manifest.mjs';
 import { check, publicKey } from '../verify-update.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -131,4 +131,11 @@ test('the verifier accepts a signature for its version and refuses another versi
   assert.throws(() => check(pub, Buffer.concat([data, Buffer.from('x')]), sig, '0.2.1'), /does not verify/);
   const other = { ...pub, keynum: Buffer.alloc(8) };
   assert.throws(() => check(other, data, sig, '0.2.1'), /another key/);
+});
+
+test('the update\'s note and the release\'s say beta, and how each system is signed (G-842)', () => {
+  assert.equal(NOTES, 'Versione beta: fai spesso una copia con Esporta tutto. Per macOS firmata e notarizzata da Apple, per Windows non ancora firmata.');
+  const release = jobs.publish.match(/--notes "([^"]*)"/)[1];
+  assert.ok(release.startsWith(`${NOTES} `), release);
+  for (const note of [NOTES, release]) assert.doesNotMatch(note, /Build interna|dati di prova/i);
 });
