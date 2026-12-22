@@ -37,6 +37,17 @@ test('Windows installs passively; the base config makes no update archives', () 
   assert.notEqual(conf.bundle.createUpdaterArtifacts, true);
 });
 
+test('the Windows installer closes what runs from the app\'s folder, by its whole path, before it copies or removes', () => {
+  const file = conf.bundle.windows.nsis.installerHooks;
+  assert.equal(file, 'windows/hooks.nsh');
+  const hooks = read(`src-tauri/${file}`);
+  for (const hook of ['NSIS_HOOK_PREINSTALL', 'NSIS_HOOK_PREUNINSTALL']) assert.match(hooks, new RegExp(`!macro ${hook}\\n  !insertmacro LEXCRAFT_CLOSE_PROCESSES\\n!macroend`));
+  // Never by a program's name: another application's node.exe is not ours to close.
+  assert.match(hooks, /QueryFullProcessImageNameW/);
+  assert.doesNotMatch(hooks, /taskkill|KillProcess|FindProcess/i);
+  assert.match(read('.github/workflows/ci.yml'), /run: node scripts\/windows-update-flow\.mjs/);
+});
+
 test('the builds carry the online origin the guard checked against its own discovery', () => {
   assert.match(jobs.guard, /ORIGIN: https:\/\/app\.lexcraft\.it\n/);
   assert.match(jobs.guard, /\[ "\$\{issuer%\/\}" = "\$ORIGIN" \]/);

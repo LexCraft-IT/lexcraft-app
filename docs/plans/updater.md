@@ -178,6 +178,11 @@ The same instructions set the tag ruleset and the `updater` environment with its
   - Whether macOS's «Gestione app» (App Management) lets an ad-hoc app replace itself in `/Applications` is to be
     seen in the first test (step 4).
   - An archive the app downloads itself carries no quarantine flag, so there is no second «Apri comunque».
+- **Windows, with an AI application open.** Its MCP process runs the installed `node.exe`, and a calculator the installed
+  Python, and Windows does not let a running program be written over. `src-tauri/windows/hooks.nsh` closes, before anything
+  is copied or removed, every process whose program is inside the app's folder, and no other. It is the new version's
+  installer that does it (an update never runs the old one's uninstaller), so it holds for the versions already out. The AI
+  application starts its process again by itself, or when it is reopened. `scripts/windows-update-flow.mjs` tries it in CI.
 - **Windows.** The installer the app downloads itself has no Mark of the Web, so SmartScreen does not ask.
 
 ## 6. Open points for Alfred and Guglielmo
