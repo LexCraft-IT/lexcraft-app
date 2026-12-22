@@ -53,6 +53,7 @@
       },
       "nsis": {
         "installMode": "currentUser",
+        "installerHooks": "windows/hooks.nsh",
         "languages": [
           "Italian",
           "English"

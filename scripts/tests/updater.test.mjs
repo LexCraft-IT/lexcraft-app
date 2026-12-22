@@ -37,6 +37,19 @@ test('Windows installs passively; the base config makes no update archives', () 
   assert.notEqual(conf.bundle.createUpdaterArtifacts, true);
 });
 
+test('the Windows installer closes the app\'s Node and Python by their whole path, and nothing else in its folder, before it copies or removes', () => {
+  const file = conf.bundle.windows.nsis.installerHooks;
+  assert.equal(file, 'windows/hooks.nsh');
+  const hooks = read(`src-tauri/${file}`);
+  for (const hook of ['NSIS_HOOK_PREINSTALL', 'NSIS_HOOK_PREUNINSTALL']) assert.match(hooks, new RegExp(`!macro ${hook}\\n  !insertmacro LEXCRAFT_CLOSE_PROCESSES\\n!macroend`));
+  // Never by a program's name: another application's node.exe is not ours to close.
+  assert.match(hooks, /QueryFullProcessImageNameW/);
+  assert.doesNotMatch(hooks, /taskkill|KillProcess|FindProcess/i);
+  // Nor everything in the folder: the uninstaller itself runs there when the installer starts it.
+  assert.match(hooks, /\$\{If\} \$R1 == "\$9node\.exe"\n +\$\{OrIf\} \$R1 == "\$9node\.exe\.closing"\n +\$\{OrIf\} \$R0 == "\$9python\\"/);
+  assert.match(read('.github/workflows/ci.yml'), /run: node scripts\/windows-update-flow\.mjs/);
+});
+
 test('the builds carry the online origin the guard checked against its own discovery', () => {
   assert.match(jobs.guard, /ORIGIN: https:\/\/app\.lexcraft\.it\n/);
   assert.match(jobs.guard, /\[ "\$\{issuer%\/\}" = "\$ORIGIN" \]/);
