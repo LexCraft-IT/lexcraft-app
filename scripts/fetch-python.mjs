@@ -6,11 +6,13 @@
 //    pinned (`--require-hashes --only-binary=:all: --no-deps`), the production image's versions (the core's rule 23);
 // 3. the scrapers themselves from the pinned core (`services/visualex`: app.py, local_app.py and the package, not the
 //    tests, MERL-T or the harnesses), into src-tauri/resources/scrapers/, laid out as in the repository because the
-//    service reads `version.txt` two folders above itself.
+//    service reads `version.txt` two folders above itself;
+// 4. mcp-legal-it, the lawyer's calculators (lexcraft-core's spec 2026-12-21-app-calculators-design §5), from the pinned
+//    legal-it/, with its own packages in a folder of its own, into src-tauri/resources/legal-it/. Same interpreter.
 // It runs on the triple it builds for (the interpreter installs its own wheels): CI builds each platform on its own.
 //   node scripts/fetch-python.mjs [<target triple>]        (default: this machine's, from rustc)
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -31,6 +33,9 @@ export const PRUNED = {
 };
 /** What of `services/visualex` the app ships: the service and its package. */
 export const SCRAPER_FILES = ['app.py', 'local_app.py', 'visualex_api'];
+/** Taken out of mcp-legal-it's packages: pywin32's IDE, COM and samples (`mcp` uses its job objects only), the launchers. */
+export const LEGAL_IT_PRUNED = ['bin', 'Scripts', 'share', 'pythonwin', 'win32com', 'win32comext', 'adodbapi', 'isapi', 'pythoncom.py', 'PyWin32.chm',
+  'win32/Demos', 'win32/test', 'win32/include', 'win32/libs', 'win32/scripts'];
 /** Never shipped, wherever they sit in the package. */
 const SKIPPED = new Set(['__pycache__', 'tests', '.pytest_cache']);
 
@@ -74,6 +79,12 @@ async function main() {
   const resources = path.join(root, 'src-tauri/resources');
   const pythonDir = path.join(resources, 'python');
   const scrapersDir = path.join(resources, 'scrapers');
+  const legalItDir = path.join(resources, 'legal-it');
+  const legalIt = path.join(root, 'legal-it');
+  if (!existsSync(path.join(legalIt, 'plugin/server/mcp_legal_it/cli.py'))) {
+    console.error('[fetch-python] legal-it/ is missing: git submodule update --init');
+    process.exit(1);
+  }
 
   const bytes = await download(`https://github.com/astral-sh/python-build-standalone/releases/download/${RELEASE}/${encodeURIComponent(archive.file)}`);
   const digest = createHash('sha256').update(bytes).digest('hex');
@@ -95,9 +106,14 @@ async function main() {
   // The packages, by the interpreter just checked: only the pinned wheels, nothing resolved, nothing built.
   const python = path.join(pythonDir, archive.python);
   // --isolated: -I keeps Python from the user's site, not pip from its own configuration files (an index named there).
-  execFileSync(python, ['-I', '-m', 'pip', 'install', '--isolated', '--quiet', '--disable-pip-version-check', '--no-cache-dir',
-    '--require-hashes', '--only-binary=:all:', '--no-deps', '--no-compile',
-    '-r', path.join(root, 'scripts/python', `${triple}.txt`)], { stdio: 'inherit', env: { PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? '' } });
+  const install = (list, ...where) => execFileSync(python, ['-I', '-m', 'pip', 'install', '--isolated', '--quiet', '--disable-pip-version-check', '--no-cache-dir',
+    '--require-hashes', '--only-binary=:all:', '--no-deps', '--no-compile', ...where, '-r', path.join(root, 'scripts/python', list)],
+  { stdio: 'inherit', env: { PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? '' } });
+  install(`${triple}.txt`);
+  rmSync(legalItDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  const packages = path.join(legalItDir, 'site-packages');
+  install(`legal-it-${triple}.txt`, '--target', packages);
+  for (const unused of LEGAL_IT_PRUNED) rmSync(path.join(packages, unused), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 
   // What the scrapers never use: the installer once the wheels are in, the IDE, Tk, the headers.
   for (const unused of PRUNED[triple]) rmSync(path.join(pythonDir, unused), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -111,13 +127,22 @@ async function main() {
   }
   cpSync(path.join(root, 'core/version.txt'), path.join(scrapersDir, 'version.txt'));
 
+  // mcp-legal-it: its package as released, our two-line start, its licence texts beside it.
+  cpSync(path.join(legalIt, 'plugin/server/mcp_legal_it'), path.join(legalItDir, 'mcp_legal_it'), { recursive: true, filter: (from) => !SKIPPED.has(path.basename(from)) });
+  cpSync(path.join(root, 'scripts/python/legal_it_main.py'), path.join(legalItDir, 'main.py'));
+  for (const text of ['LICENSE', 'NOTICE', 'LICENSES']) cpSync(path.join(legalIt, text), path.join(legalItDir, text), { recursive: true });
+  // Copied, not installed: its version is in its pyproject, not in the packages' metadata.
+  const version = /^version = "([^"]+)"/m.exec(readFileSync(path.join(legalIt, 'plugin/server/pyproject.toml'), 'utf8'))[1];
+  execFileSync(python, ['-I', '-B', path.join(root, 'scripts/python/legal_it_catalog.py'), legalItDir, version],
+    { stdio: 'inherit', env: { PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? '', LEGAL_CACHE: 'off' } });
+
   // The bytecode, once, here: the app runs Python with -B, so nothing is written into its own folder at run time (a
   // signed app's seal, a per-user install's files). `unchecked-hash`: valid whatever the files' times after copying.
-  execFileSync(python, ['-I', '-m', 'compileall', '-q', '-j', '0', '--invalidation-mode', 'unchecked-hash', pythonDir, scrapersDir],
+  execFileSync(python, ['-I', '-m', 'compileall', '-q', '-j', '0', '--invalidation-mode', 'unchecked-hash', pythonDir, scrapersDir, legalItDir],
     { stdio: 'inherit', env: { PATH: process.env.PATH ?? '', SystemRoot: process.env.SystemRoot ?? '' } });
 
   const mb = (n) => `${(n / 1024 / 1024).toFixed(1)} MB`;
-  console.log(`[fetch-python] Python ${PYTHON} for ${triple}, SHA-256 checked, its packages hash-pinned: python ${mb(sizeOf(pythonDir))}, scrapers ${mb(sizeOf(scrapersDir))}`);
+  console.log(`[fetch-python] Python ${PYTHON} for ${triple}, SHA-256 checked, its packages hash-pinned: python ${mb(sizeOf(pythonDir))}, scrapers ${mb(sizeOf(scrapersDir))}, legal-it ${mb(sizeOf(legalItDir))}`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();

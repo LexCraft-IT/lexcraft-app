@@ -132,6 +132,7 @@ jobs:
           codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep com.apple.security.cs.allow-jit > /dev/null
           "$app/Contents/MacOS/node" core/apps/server/scripts/local-flow.mjs
           "$app/Contents/MacOS/node" scripts/mcp-flow.mjs "$app/Contents/Resources"
+          "$app/Contents/MacOS/node" scripts/legal-it-flow.mjs "$app/Contents/Resources"
       # The release's files under the names scripts/updater-manifest.mjs expects (assetNames). On macOS the update
       # archive is the .app in a tar.gz, as the updater reads it (its first path component skipped); on Windows it is
       # the NSIS installer itself.
