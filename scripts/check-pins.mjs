@@ -13,12 +13,19 @@ const git = (cwd, ...args) => execFileSync('git', args, { cwd: path.join(root, c
 const DEVELOP_ALLOWED = new Set();
 let failed = false;
 
-for (const sub of ['core', 'mcp', 'web']) {
+for (const sub of ['core', 'mcp', 'web', 'legal-it']) {
   const head = git(sub, 'rev-parse', 'HEAD');
   const tags = git(sub, 'ls-remote', '--tags', 'origin')
     .split('\n')
     .filter((line) => line.startsWith(head) && /refs\/tags\/v\d+\.\d+\.\d+(\^\{\})?$/.test(line))
     .map((line) => line.split('refs/tags/')[1].replace('^{}', ''));
+  // mcp-legal-it from 3.0.0 on: LEGAL_TOOLS and MCP_OUTPUT_DIR, which the calculators rest on, came with it. A beta is
+  // no release tag here (the pattern above).
+  if (sub === 'legal-it' && tags.length > 0 && Number(tags[0].slice(1).split('.')[0]) < 3) {
+    console.error(`NOT OK ${sub} at ${tags[0]}: 3.0.0 or later`);
+    failed = true;
+    continue;
+  }
   if (tags.length > 0) {
     console.log(`ok ${sub} at ${tags[0]}`);
     continue;

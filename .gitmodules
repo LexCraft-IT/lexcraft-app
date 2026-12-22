@@ -10,3 +10,7 @@
 	path = mcp
 	url = https://github.com/LexCraft-IT/lexcraft-mcp.git
 	shallow = true
+[submodule "legal-it"]
+	path = legal-it
+	url = https://github.com/LexCraft-IT/mcp-legal-it.git
+	shallow = true
