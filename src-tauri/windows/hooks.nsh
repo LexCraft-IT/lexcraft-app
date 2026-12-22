@@ -3,8 +3,10 @@
 ; An AI application connected to LexCraft keeps the installed node.exe running for as long as it is open, and a calculator
 ; the installed Python for some minutes. Windows does not let a running program be written over: the update would stop on a
 ; question, or leave the files of two versions. Tauri's template closes the app's own executable only. So, before a file
-; is copied or removed, every process whose program is inside the app's folder is closed, and no other: a process is known by its
-; program's whole path, never by its name.
+; is copied or removed, the two programs the app leaves running are closed: <folder>\node.exe and what runs from
+; <folder>\python. No other: a process is known by its program's whole path, never by its name, and not everything in the
+; folder is ours to close. The uninstaller runs from there when the installer starts it (`_?=`), and a lawyer may have
+; written a folder of his own that holds other programs.
 
 !macro LEXCRAFT_CLOSE_PROCESSES
   ; The app first, as the template does right after this hook (it asks the lawyer, except in an update): its local
@@ -24,13 +26,14 @@
   Push $R0
   Push $R1
 
-  ; $9: the app's folder in its long form with a last «\», so that «LexCraft altro» is not it. $8: its length.
+  ; $9: the app's folder in its long form with a last «\», so that «LexCraft altro» is not it. $8: the length of its
+  ; python folder's path.
   System::Call 'kernel32::GetLongPathNameW(w "$INSTDIR", w .r9, i ${NSIS_MAX_STRLEN}) i .r0'
   ${If} $0 = 0
     StrCpy $9 "$INSTDIR"
   ${EndIf}
   StrCpy $9 "$9\"
-  StrLen $8 $9
+  StrLen $8 "$9python\"
   System::Alloc 16384
   Pop $5
 
@@ -57,9 +60,10 @@
           ${If} $0 = 0
             StrCpy $R1 $R0
           ${EndIf}
-          StrCpy $R1 $R1 $8
+          StrCpy $R0 $R1 $8
           ; Without regard to case, as Windows' own paths.
-          ${If} $R1 == $9
+          ${If} $R1 == "$9node.exe"
+          ${OrIf} $R0 == "$9python\"
             StrCpy $6 1
             ${If} $7 > 6
               System::Call 'kernel32::TerminateProcess(p r1, i 0)'

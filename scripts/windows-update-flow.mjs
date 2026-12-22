@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // An update on Windows while an AI application is using LexCraft: its MCP process runs the installed node.exe, and a
 // calculator the installed Python, for as long as that application is open. Windows does not let a running program be
-// written over, so the new installer must close what runs from the app's folder, and nothing else
+// written over, so the new installer must close those two, and nothing else
 // (src-tauri/windows/hooks.nsh). Windows only, after `tauri build`, on a computer without LexCraft: CI.
 //   node scripts/windows-update-flow.mjs [<installer>]
 // The installed version is made «old» by hand: a few files are changed, and must come back as the installer has them.
@@ -25,6 +25,7 @@ if (existsSync(home)) {
   process.exit(1);
 }
 const neighbour = `${home} altro`;
+const guest = path.join(home, 'di un altro');
 const base = mkdtempSync(path.join(tmpdir(), 'lxu-'));
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failed = 0;
@@ -113,7 +114,7 @@ function aiApplication() {
 
 const OLD = ['node.exe', 'python/python.exe', 'python/python312.dll', 'legal-it/main.py', 'legal-it/mcp_legal_it/cli.py', 'mcp/lexcraft-mcp-local.mjs'];
 let ai = null;
-let stranger = null;
+let strangers = [];
 try {
   await new Promise((resolve) => app.listen(address, resolve));
   check('the version before installs', (await run(installer, ['/S', '/NS'], 300_000)) === 0 && existsSync(path.join(home, 'node.exe')), home);
@@ -126,11 +127,16 @@ try {
   check('an AI application runs a calculator of the version before', await ai.calculate());
   const before = running(home);
   check('the installed Node and Python are running', ['node.exe', 'python.exe'].every((name) => before.some(({ file }) => file.toLowerCase().endsWith(name))), before);
-  // A program of the same name in a folder whose name begins the same way: not ours to close.
-  mkdirSync(neighbour);
-  copyFileSync(process.execPath, path.join(neighbour, 'node.exe'));
-  stranger = spawn(path.join(neighbour, 'node.exe'), ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  // Programs of the same name that are not ours to close: in a folder whose name begins the same way, and in one of
+  // someone else's inside the app's (a lawyer may have chosen a folder that holds other programs).
+  strangers = [neighbour, guest].map((folder) => {
+    mkdirSync(folder);
+    copyFileSync(process.execPath, path.join(folder, 'node.exe'));
+    return spawn(path.join(folder, 'node.exe'), ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  });
+  const untouched = () => strangers.every((child) => child.exitCode === null && child.signalCode === null) && running(neighbour).length === 1 && running(guest).length === 1;
   await wait(500);
+  check('two programs that are not the app\'s are running', untouched());
 
   // As the updater runs it (tauri-plugin-updater: passive), but for the restart of the app.
   const started = Date.now();
@@ -140,26 +146,34 @@ try {
   for (const file of OLD) check(`${file} is the new one`, digest(path.join(home, file)) === released[file], digest(path.join(home, file)).slice(0, 12));
   const after = running(home);
   check('nothing of the version before is still running', before.every(({ id }) => !after.some((now) => now.id === id)), { before, after });
-  check('a program outside the app\'s folder was left alone', stranger.exitCode === null && stranger.signalCode === null && running(neighbour).length === 1);
+  check('the programs that are not the app\'s were left alone', untouched());
   for (let n = 0; n < 50 && !ai.state.child?.pid; n += 1) await wait(200);
   await wait(1000);
   check('the AI application starts it again and runs a calculator of the new version', ai.state.starts > 1 && (await ai.calculate()), ai.state.starts);
 
-  // Removed while it is in use: nothing of the programs stays.
+  // The installer started by hand runs the uninstaller in place («uninstall first»), so from the app's own folder: it must
+  // not close itself. Its exit says nothing (a program closed so may answer 0): the files do.
+  const gone = () => ['lexcraft.exe', 'node.exe', 'python/python.exe'].filter((file) => existsSync(path.join(home, file)));
+  await run(path.join(home, 'uninstall.exe'), ['/S', `_?=${home}`], 120_000);
+  check('the uninstaller run in place removes the programs in use', gone().length === 0, gone());
+  check('and leaves the others alone', untouched());
+
+  // Installed again and removed as from Windows' settings, where the uninstaller runs from a copy.
+  check('it installs again', (await run(installer, ['/S', '/NS'], 300_000)) === 0 && gone().length === 3, gone());
+  for (let n = 0; n < 50 && !running(home).some(({ file }) => file.toLowerCase() === path.join(home, 'node.exe').toLowerCase()); n += 1) await wait(200);
   await run(path.join(home, 'uninstall.exe'), ['/S'], 120_000);
-  for (let n = 0; n < 120 && existsSync(path.join(home, 'python/python.exe')); n += 1) await wait(500);
-  await wait(2000);
-  check('the uninstaller removes the programs in use', !existsSync(path.join(home, 'node.exe')) && !existsSync(path.join(home, 'python/python.exe')));
-  check('and leaves the program outside alone', running(neighbour).length === 1);
+  for (let n = 0; n < 120 && gone().length > 0; n += 1) await wait(500);
+  check('the uninstaller removes the programs in use', gone().length === 0, gone());
+  check('and leaves the others alone', untouched());
 } catch (error) {
   check('the flow reaches its end', false, error instanceof Error ? error.message : String(error));
 } finally {
   ai?.close();
-  stranger?.kill();
+  for (const child of strangers) child.kill();
   app.closeAllConnections();
   app.close();
   await wait(1000);
-  for (const folder of [neighbour, base]) rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  for (const folder of [neighbour, home, base]) rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
 console.log(failed ? `[windows-update-flow] ${failed} check(s) failed` : '[windows-update-flow] all checks passed');
 process.exit(failed ? 1 : 0);
