@@ -49,7 +49,10 @@ npx tauri dev                                          # the window, on this com
   configuration and the workflow to `docs/plans/updater.md`.
 - **Secrets.** The database key lives in the system's keychain (macOS) or Credential Manager (Windows) and is
   written only to the local server's stdin, with the launch secret. Never to a file, a log or the environment.
-- **The online account (G-659)** reaches the public sources only; practice data never goes through it. It exists only
+- **The online account (G-659)** reaches the public sources and the community: its glosse, and, with a permission the
+  lawyer gives once on the web's page (`community:write`, G-850, G-851), what he publishes from the reader. The app asks
+  for that permission at every sign-in and tells the server so (`LEXCRAFT_COMMUNITY_WRITE=1`); the box on the page grants
+  it, never the request. Practice data never goes through the account. It exists only
   in a build given `LEXCRAFT_ONLINE_ORIGIN` (an https origin, at build time: `LEXCRAFT_ONLINE_ORIGIN=https://…
   cargo build`); without it there is no menu item and the server is started without the variable, so it never forwards.
   The sign-in runs in the system browser (OAuth, PKCE S256, a loopback listener on 127.0.0.1 that answers one

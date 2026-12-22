@@ -14,10 +14,13 @@ use tauri::Url;
 
 /// What the app registers itself as (RFC 7591): the core tells the desktop app from any other client by this.
 pub const SOFTWARE_ID: &str = "it.lexcraft.app";
-/// What the desktop app asks for (G-659): reading the public sources, and the community's glosse read-only
-/// (`community:read`, Guglielmo: «no io voglio le glosse anche nell'app»). The core gives the second only beside the
-/// first, and only on three GET routes; nothing is ever written with them.
-pub const SCOPE: &str = "sources:read community:read";
+/// What the desktop app asks for (G-659): reading the public sources, the community's glosse (`community:read`,
+/// Guglielmo: «no io voglio le glosse anche nell'app»), and publishing there from the reader (`community:write`, G-850).
+/// Asking for the last grants nothing: the web's page offers it as a box never ticked in advance (G-851), and the reply
+/// names only what was given. An online server that does not know it refuses the whole sign-in, so the core goes online
+/// first (lexcraft-core's spec 2026-12-22-app-community-writes-design §4). The server is told with
+/// `LEXCRAFT_COMMUNITY_WRITE` (`sidecar::server_command`): the two go together.
+pub const SCOPE: &str = "sources:read community:read community:write";
 /// How long the loopback listener waits for the browser to come back.
 pub const LISTEN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1290,7 +1293,7 @@ pub(crate) mod tests {
             let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).map(|(_, v)| v.into_owned()).unwrap();
             assert_eq!(get("response_type"), "code");
             assert_eq!(get("code_challenge_method"), "S256");
-            assert_eq!(get("scope"), "sources:read community:read");
+            assert_eq!(get("scope"), "sources:read community:read community:write");
             assert_eq!(get("client_id"), "cid");
             assert_eq!(get("resource"), format!("{issuer}/sources"));
             let redirect = Url::parse(&get("redirect_uri")).unwrap();
