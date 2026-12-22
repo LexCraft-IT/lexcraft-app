@@ -27,6 +27,8 @@ def hook(event, args):
 sys.addaudithook(hook)
 runpy.run_path(sys.argv[1], run_name="__main__")`;
 
+/** The day the golden was recorded: a table past its last one makes mcp-legal-it refuse, whatever the packaging. */
+const TODAY = '2026-12-22';
 const P = '[PROVA]';
 const CALLS = {
   interessi: ['interessi_legali', { capitale: 10000, data_inizio: '2023-01-01', data_fine: '2026-06-30' }],
@@ -64,10 +66,10 @@ const check = (name, ok, detail = '') => {
 
 const names = [...Object.values(CALLS).map(([name]) => name), ...Object.keys(FILES)];
 const started = Date.now();
-const child = spawn(python, recording ? ['-I', '-B', main] : ['-I', '-B', '-c', OFFLINE, main], {
+const child = spawn(python, recording ? ['-I', '-B', '-X', 'utf8', main] : ['-I', '-B', '-X', 'utf8', '-c', OFFLINE, main], {
   cwd: base,
   // As lexcraft-mcp's local entry starts it: nothing of the caller's environment but what Windows needs.
-  env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: base, TMP: base, HOME: base, USERPROFILE: base, LEGAL_CACHE: 'off', MCP_OUTPUT_DIR: out, LEGAL_TOOLS: names.join(','), PYTHONUTF8: '1' },
+  env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: base, TMP: base, HOME: base, USERPROFILE: base, LEGAL_CACHE: 'off', MCP_OUTPUT_DIR: out, LEGAL_TOOLS: names.join(','), LEGAL_TODAY: TODAY },
   stdio: ['pipe', 'pipe', 'pipe'],
 });
 let stderr = '';
