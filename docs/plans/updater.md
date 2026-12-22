@@ -129,6 +129,31 @@ Apple team (`8PDA788V8U`), so Gatekeeper names «Luca Pileri».
 - `gh release create <tag> --verify-tag` publishes, as a normal release, the `.dmg`, the NSIS `.exe`, the macOS
   archive, the signatures and `latest.json`.
 
+### 2b. The two approvals, from the phone
+
+Guglielmo gives both approvals of a release. A session may push the tag and follow the run, never approve: it works with
+his GitHub account, so GitHub cannot tell its approval from his.
+
+The run stops twice, and the second request comes only after the first job has finished:
+
+| Stop | When, about | What the approval lets out |
+|---|---|---|
+| `apple` | 15–20 minutes after the tag, when both builds are done | the Developer ID and the notarization key (§2a) |
+| `updater` | about 10 minutes after the first approval | the key that signs the updates of every installed app; the release is published right after |
+
+**Once, on the phone.** In the GitHub app: Profile, the gear, Notifications («Configure Notifications» on Android), and
+turn on the requests to approve a deployment. Without the app, GitHub's own notifications give the same link.
+
+**At each stop:**
+1. Open the link of the run: from the notification, or the one the session sends. If the GitHub app shows no button to
+   approve, open the same link in the phone's browser, signed in to GitHub.
+2. Check three things: the run is «Release» of `LexCraft-IT/lexcraft-app`; its tag is the version you agreed to
+   publish; the jobs before the stop are green.
+3. **Review deployments**, tick the environment (`apple` the first time, `updater` the second), **Approve and deploy**.
+
+If a request comes for a release you did not agree to, choose **Reject**: the run fails and nothing is published. Then
+ask who pushed the tag.
+
 **Actions.** Every action is pinned to a full SHA, and no cache is restored. There is no third-party release
 action. `permissions: contents: read` applies at the top.
 
