@@ -132,6 +132,11 @@ jobs:
           "$app/Contents/MacOS/node" core/apps/server/scripts/local-flow.mjs
           "$app/Contents/MacOS/node" scripts/mcp-flow.mjs "$app/Contents/Resources"
           "$app/Contents/MacOS/node" scripts/legal-it-flow.mjs "$app/Contents/Resources"
+      # An update while an AI application is using LexCraft: the installed Node and Python are running, and Windows does not
+      # let a running program be written over (src-tauri/windows/hooks.nsh).
+      - name: The update with an AI application open (Windows)
+        if: runner.os == 'Windows'
+        run: node scripts/windows-update-flow.mjs
       - name: Sizes
         shell: bash
         run: |

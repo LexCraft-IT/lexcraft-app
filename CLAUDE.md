@@ -10,6 +10,7 @@ The people who develop here are lawyers first: say plainly when a change carries
 |---|---|
 | `src-tauri/` | the Rust shell (Tauri, pinned exactly in `Cargo.toml` and `Cargo.lock`); `oauth.rs` and `online.rs` are the sign-in to LexCraft online |
 | `src-tauri/src/mcp.rs` | the AI applications' connection to Work (T145): the native consent and the writing of the application's configuration; see the rule below |
+| `src-tauri/windows/hooks.nsh`, `scripts/windows-update-flow.mjs` | the Windows installer closes the app's Node and Python, which an AI application keeps running, before it copies or removes; tried in CI (`docs/plans/updater.md`) |
 | `src-tauri/capabilities/` | what each window may call; reviewed by CODEOWNERS |
 | `ui/` | the shell's own starting page («si sta avviando»), nothing else |
 | `scripts/tests/` | `npm test`: the configuration's security invariants |
