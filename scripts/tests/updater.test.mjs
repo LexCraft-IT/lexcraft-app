@@ -46,7 +46,7 @@ test('the Windows installer closes the app\'s Node and Python by their whole pat
   assert.match(hooks, /QueryFullProcessImageNameW/);
   assert.doesNotMatch(hooks, /taskkill|KillProcess|FindProcess/i);
   // Nor everything in the folder: the uninstaller itself runs there when the installer starts it.
-  assert.match(hooks, /\$\{If\} \$R1 == "\$9node\.exe"\n +\$\{OrIf\} \$R0 == "\$9python\\"/);
+  assert.match(hooks, /\$\{If\} \$R1 == "\$9node\.exe"\n +\$\{OrIf\} \$R1 == "\$9node\.exe\.closing"\n +\$\{OrIf\} \$R0 == "\$9python\\"/);
   assert.match(read('.github/workflows/ci.yml'), /run: node scripts\/windows-update-flow\.mjs/);
 });
 

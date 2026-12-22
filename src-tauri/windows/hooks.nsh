@@ -40,6 +40,12 @@
   ; Up to thirty looks, half a second apart. The first six only wait: the server of an app just closed needs a moment.
   ${ForEach} $7 1 30 + 1
     StrCpy $6 0
+    ; Then node.exe is moved aside before its processes are closed, which Windows allows while it runs: an AI application
+    ; starts its process again within the moment it is gone, and the file would be in use again before it is written.
+    ${If} $7 > 6
+      Delete "$INSTDIR\node.exe.closing"
+      Rename "$INSTDIR\node.exe" "$INSTDIR\node.exe.closing"
+    ${EndIf}
     System::Call 'kernel32::K32EnumProcesses(p r5, i 16384, *i .r4) i .r0'
     ${If} $0 = 0
       StrCpy $4 0
@@ -63,6 +69,7 @@
           StrCpy $R0 $R1 $8
           ; Without regard to case, as Windows' own paths.
           ${If} $R1 == "$9node.exe"
+          ${OrIf} $R1 == "$9node.exe.closing"
           ${OrIf} $R0 == "$9python\"
             StrCpy $6 1
             ${If} $7 > 6
@@ -75,9 +82,11 @@
       ${EndIf}
     ${EndWhile}
     ${If} $6 = 0
-      ; An AI application may start its process again at once: without node.exe it cannot, until the new one is there.
+      ; None is running: both go, and with no node.exe none can start until the new one is there.
       Delete "$INSTDIR\node.exe"
+      Delete "$INSTDIR\node.exe.closing"
       ${IfNot} ${FileExists} "$INSTDIR\node.exe"
+      ${AndIfNot} ${FileExists} "$INSTDIR\node.exe.closing"
         ${Break}
       ${EndIf}
     ${EndIf}
@@ -86,6 +95,7 @@
     ${EndIf}
   ${Next}
 
+  ClearErrors
   System::Free $5
   Pop $R1
   Pop $R0

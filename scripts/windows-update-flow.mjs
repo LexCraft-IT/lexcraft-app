@@ -151,6 +151,7 @@ try {
   console.log(`the update took ${Math.round((Date.now() - started) / 1000)} s`);
   check('the update ends by itself, with no question on the screen', code === 0, `exit ${code}`);
   for (const file of OLD) check(`${file} is the new one`, digest(path.join(home, file)) === released[file], digest(path.join(home, file)).slice(0, 12));
+  check('nothing is left of the file moved aside', !existsSync(path.join(home, 'node.exe.closing')));
   const after = running(home);
   check('nothing of the version before is still running', before.every(({ id }) => !after.some((now) => now.id === id)), { before, after });
   check('the programs that are not the app\'s were left alone', untouched());
