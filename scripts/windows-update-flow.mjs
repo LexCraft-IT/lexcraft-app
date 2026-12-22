@@ -77,9 +77,16 @@ function aiApplication() {
   let id = 0;
   const begin = () => {
     if (!state.open) return;
-    const child = spawn(path.join(home, 'node.exe'), [path.join(home, 'mcp/lexcraft-mcp-local.mjs')], {
-      cwd: base, env: { SystemRoot: process.env.SystemRoot, TEMP: base, TMP: base, LEXCRAFT_MCP_TOKEN: token, LEXCRAFT_MCP_ADDRESS: address }, stdio: ['pipe', 'pipe', 'ignore'],
-    });
+    let child;
+    try {
+      child = spawn(path.join(home, 'node.exe'), [path.join(home, 'mcp/lexcraft-mcp-local.mjs')], {
+        cwd: base, env: { SystemRoot: process.env.SystemRoot, TEMP: base, TMP: base, LEXCRAFT_MCP_TOKEN: token, LEXCRAFT_MCP_ADDRESS: address }, stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    } catch {
+      // The installer is writing it: Node throws EBUSY or EPERM here, where a missing file is an «error» event.
+      setTimeout(begin, 100);
+      return;
+    }
     state.child = child;
     let rest = '';
     child.stdin.on('error', () => undefined);
@@ -153,17 +160,17 @@ try {
 
   // The installer started by hand runs the uninstaller in place («uninstall first»), so from the app's own folder: it must
   // not close itself. Its exit says nothing (a program closed so may answer 0): the files do.
-  const gone = () => ['lexcraft.exe', 'node.exe', 'python/python.exe'].filter((file) => existsSync(path.join(home, file)));
+  const left = () => ['lexcraft.exe', 'node.exe', 'python/python.exe'].filter((file) => existsSync(path.join(home, file)));
   await run(path.join(home, 'uninstall.exe'), ['/S', `_?=${home}`], 120_000);
-  check('the uninstaller run in place removes the programs in use', gone().length === 0, gone());
+  check('the uninstaller run in place removes the programs in use', left().length === 0, left());
   check('and leaves the others alone', untouched());
 
   // Installed again and removed as from Windows' settings, where the uninstaller runs from a copy.
-  check('it installs again', (await run(installer, ['/S', '/NS'], 300_000)) === 0 && gone().length === 3, gone());
+  check('it installs again', (await run(installer, ['/S', '/NS'], 300_000)) === 0 && left().length === 3, left());
   for (let n = 0; n < 50 && !running(home).some(({ file }) => file.toLowerCase() === path.join(home, 'node.exe').toLowerCase()); n += 1) await wait(200);
   await run(path.join(home, 'uninstall.exe'), ['/S'], 120_000);
-  for (let n = 0; n < 120 && gone().length > 0; n += 1) await wait(500);
-  check('the uninstaller removes the programs in use', gone().length === 0, gone());
+  for (let n = 0; n < 120 && left().length > 0; n += 1) await wait(500);
+  check('the uninstaller removes the programs in use', left().length === 0, left());
   check('and leaves the others alone', untouched());
 } catch (error) {
   check('the flow reaches its end', false, error instanceof Error ? error.message : String(error));
