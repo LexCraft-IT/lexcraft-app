@@ -22,7 +22,9 @@ from mcp_legal_it.tool_annotations import ONLINE_SOURCES, PREVIGENTE, WRITES_FIL
 def dates(table):
     with open(os.path.join(root, "mcp_legal_it", "data", f"{table}.json"), encoding="utf-8") as file:
         vintage = json.load(file).get("_vintage") or {}
-    return {"updated": vintage.get("aggiornato_al"), "until": vintage.get("copre_fino_a")}
+    return {"updated": vintage.get("aggiornato_al"), "until": vintage.get("copre_fino_a"),
+            # A source that publishes in arrears (ISTAT's index): past `until` by fewer days than these is not stale.
+            "grace": vintage.get("tolleranza_giorni", 0)}
 
 
 async def listed():
