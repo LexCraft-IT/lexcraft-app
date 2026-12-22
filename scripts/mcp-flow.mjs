@@ -216,6 +216,8 @@ async function flow() {
     const sum = { nome: 'interessi_legali', argomenti: { capitale: 10000, data_inizio: '2023-01-01', data_fine: '2026-06-30' } };
     const done = await ai.tool('lexcraft_usa_calcolatore', sum);
     check('it runs it: the sum, the calculator\'s name, its tables\' dates', !done.error && /«Interessi legali»/.test(done.text[0]) && /tassi legali: .*\d{2}\/\d{2}\/\d{4}/.test(done.text[0]) && JSON.parse(done.text[1]).totale_interessi === 1028.66, done);
+    const guess = await ai.tool('lexcraft_usa_calcolatore', { ...sum, argomenti: { ...sum.argomenti, accetta_precisione: 'BOH' } });
+    check('a grade that does not exist is refused, and none is offered', guess.error && /ripeti senza/.test(guess.text[0]), guess);
     const act = await ai.tool('lexcraft_crea_file_calcolatore', { nome: 'esporta_atto_docx', argomenti: { testo: '[PROVA] Testo.', titolo: '[PROVA] Atto' } });
     const folder = path.join(dataDir, 'calcolatori');
     const files = existsSync(folder) ? readdirSync(folder) : [];
