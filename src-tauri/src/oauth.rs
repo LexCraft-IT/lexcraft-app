@@ -837,7 +837,7 @@ pub(crate) mod tests {
         assert_eq!(
             url,
             "https://example.org/oauth/authorize?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Fcallback\
-             &code_challenge=CHAL&code_challenge_method=S256&scope=sources%3Aread+community%3Aread&state=ST_ATE&resource=https%3A%2F%2Fexample.org%2Fsources"
+             &code_challenge=CHAL&code_challenge_method=S256&scope=sources%3Aread+community%3Aread+community%3Awrite&state=ST_ATE&resource=https%3A%2F%2Fexample.org%2Fsources"
         );
     }
 
