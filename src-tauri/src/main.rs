@@ -537,10 +537,21 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
     };
     // The page's part in connecting an account (T201): each line is the lawyer's click, handled off the reading thread.
     let accounting = handle.clone();
+    let calculators = paths.data.join(account::CALCULATORS_FOLDER);
     let on_account = move |line: account::Line| {
         let handle = accounting.clone();
+        let calculators = calculators.clone();
         std::thread::spawn(move || match line {
             account::Line::SignOut => sign_out_online(&handle),
+            account::Line::OpenCalculators => {
+                // A folder, never a link to one.
+                if !std::fs::symlink_metadata(&calculators).is_ok_and(|found| found.is_dir()) {
+                    return;
+                }
+                if let Err(error) = handle.opener().open_path(calculators.to_string_lossy(), None::<&str>) {
+                    eprintln!("[lexcraft] could not show the calculators' folder: {error}");
+                }
+            }
             account::Line::ChooseSources => {
                 let slot = handle.state::<SourcesSlot>();
                 if let Some(sources) = slot.0.get() {

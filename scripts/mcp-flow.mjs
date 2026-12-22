@@ -8,7 +8,7 @@
 //   node scripts/mcp-flow.mjs [<resources folder>]        (after scripts/build-resources.mjs)
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -206,6 +206,30 @@ async function flow() {
     check('where no practice ever shows', !practices, listed);
   } else {
     console.log('skip - the bundled MCP has no study dossiers yet: its pin is older than T216');
+  }
+
+  // The lawyer's calculators (lexcraft-core's spec 2026-12-21-app-calculators-design): the real mcp-legal-it, on the app's
+  // Python; only with an MCP and a server that have them.
+  if (tools.includes('lexcraft_usa_calcolatore')) {
+    const found = await ai.tool('lexcraft_cerca_calcolatore', { cerca: 'interessi legali' });
+    check('it finds a calculator with its arguments', found.json?.adatti?.[0]?.nome === 'interessi_legali' && 'capitale' in (found.json.adatti[0].argomenti?.properties ?? {}), found);
+    const sum = { nome: 'interessi_legali', argomenti: { capitale: 10000, data_inizio: '2023-01-01', data_fine: '2026-06-30' } };
+    const done = await ai.tool('lexcraft_usa_calcolatore', sum);
+    check('it runs it: the sum, the calculator\'s name, its tables\' dates', !done.error && /«Interessi legali»/.test(done.text[0]) && /tassi legali: .*\d{2}\/\d{2}\/\d{4}/.test(done.text[0]) && JSON.parse(done.text[1]).totale_interessi === 1028.66, done);
+    const act = await ai.tool('lexcraft_crea_file_calcolatore', { nome: 'esporta_atto_docx', argomenti: { testo: '[PROVA] Testo.', titolo: '[PROVA] Atto' } });
+    const folder = path.join(dataDir, 'calcolatori');
+    const files = existsSync(folder) ? readdirSync(folder) : [];
+    check('a file goes in the app\'s own folder, the user\'s alone', !act.error && files.length === 1 && (process.platform === 'win32' || (statSync(path.join(folder, files[0])).mode & 0o077) === 0), { act, files });
+    // The lawyer turns everything off but one group: it holds at once.
+    const page = (await call(port, 'GET', '/api/local/calculators', web)).json;
+    const penalties = page.groups.find((group) => group.id === 'penale').tools.map((tool) => tool.name);
+    const kept = await call(port, 'PUT', '/api/local/calculators', web, { profiles: [], groups: ['penale'], tools: penalties });
+    const off = await ai.tool('lexcraft_usa_calcolatore', sum);
+    check('turned off in the page, it is refused at once and says where to turn it on', kept.status === 204 && off.error && /è spento.*Impostazioni/.test(off.text[0]), { kept, off });
+    const foreign = await ai.tool('lexcraft_usa_calcolatore', { nome: 'cite_law', argomenti: { reference: 'art. 1 c.c.' } });
+    check('a tool of mcp-legal-it that reaches the network is not there', foreign.error && /non esiste/.test(foreign.text[0]), foreign);
+  } else {
+    console.log('skip - the bundled MCP or server has no calculators yet: their pins are older than G-872');
   }
 
   const trash = { cosa: 'pratica', codice: practice.code, versione: changed.json?.version };
