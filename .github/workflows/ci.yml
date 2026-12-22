@@ -88,6 +88,8 @@ jobs:
           "src-tauri/binaries/node-$triple$ext" core/apps/server/scripts/local-flow.mjs
           # The AI applications' connection (T145), the shell and the application played by the script.
           "src-tauri/binaries/node-$triple$ext" scripts/mcp-flow.mjs
+          # The calculators: one for each group, against mcp-legal-it on its own, with the network refused.
+          "src-tauri/binaries/node-$triple$ext" scripts/legal-it-flow.mjs
       # The UI smoke test (task 7): the real app and its WebView2 window, driven by tauri-driver on Windows (macOS has
       # no WKWebView driver; there the local flow above and a manual pass stand). A debug build, so that the test runs
       # on a data folder and a keychain item of its own. The Edge driver must be the WebView2 runtime's version, not
@@ -127,6 +129,7 @@ jobs:
           codesign -d --entitlements - --xml "$app/Contents/MacOS/node" | grep -q com.apple.security.cs.allow-jit
           "$app/Contents/MacOS/node" core/apps/server/scripts/local-flow.mjs
           "$app/Contents/MacOS/node" scripts/mcp-flow.mjs "$app/Contents/Resources"
+          "$app/Contents/MacOS/node" scripts/legal-it-flow.mjs "$app/Contents/Resources"
       - name: Sizes
         shell: bash
         run: |

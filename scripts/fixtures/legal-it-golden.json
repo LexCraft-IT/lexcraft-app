@@ -1,0 +1,503 @@
+{
+ "interessi_legali": {
+  "capitale": 10000,
+  "data_inizio": "2023-01-01",
+  "data_fine": "2026-06-30",
+  "tipo": "semplici",
+  "totale_interessi": 1028.66,
+  "montante": 11028.66,
+  "periodi": [
+   {
+    "dal": "2023-01-02",
+    "al": "2023-12-31",
+    "giorni": 364,
+    "tasso_pct": 5,
+    "interessi": 498.63
+   },
+   {
+    "dal": "2024-01-01",
+    "al": "2024-12-31",
+    "giorni": 366,
+    "tasso_pct": 2.5,
+    "interessi": 250.68
+   },
+   {
+    "dal": "2025-01-01",
+    "al": "2025-12-31",
+    "giorni": 365,
+    "tasso_pct": 2,
+    "interessi": 200
+   },
+   {
+    "dal": "2026-01-01",
+    "al": "2026-06-30",
+    "giorni": 181,
+    "tasso_pct": 1.6,
+    "interessi": 79.34
+   }
+  ]
+ },
+ "scadenze_impugnazioni": {
+  "data_pubblicazione": "2026-06-15",
+  "tipo_impugnazione": "cassazione",
+  "descrizione": "Ricorso per cassazione",
+  "notificata": false,
+  "tipo_termine": "lungo (6 mesi da pubblicazione)",
+  "giorni_termine": 214,
+  "scadenza": "2027-01-15",
+  "prorogata_art_155": false,
+  "giorno_settimana": "venerdì",
+  "sospensione_feriale_applicata": true,
+  "sospensione_feriale_incidente": true,
+  "riferimento_normativo": "Artt. 325, co. 2, e 327 c.p.c.; L. 742/1969, art. 1 (sospensione dal 1° al 31 agosto, come modificato dall'art. 16 DL 132/2014)",
+  "avviso_sospensione_feriale": {
+   "testo": "La sospensione feriale (1-31 agosto) ha spostato il risultato di questo calcolo. Non si applica alle materie elencate qui sotto: se la causa rientra in una di esse vale `scadenza_se_materia_esclusa`, riportata accanto a ogni scadenza che cambia (oppure ricalcolare con `materia` o con sospensione_feriale=False).",
+   "materie_escluse": [
+    {
+     "codice": "lavoro_previdenza",
+     "materia": "controversie di lavoro e di previdenza e assistenza obbligatorie",
+     "fonte": "art. 3 L. 742/1969, che richiama gli artt. 429 e 459 c.p.c. nella numerazione anteriore alla L. 533/1973 (oggi artt. 409 e 442 c.p.c.)"
+    },
+    {
+     "codice": "alimenti",
+     "materia": "cause relative ad alimenti (non il mantenimento né l'assegno divorzile, che restano soggetti alla sospensione: Cass. SS.UU. 12946/2024)",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "cautelare",
+     "materia": "procedimenti cautelari, solo per la fase cautelare (il giudizio di merito resta soggetto alla sospensione)",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "amministrazione_sostegno",
+     "materia": "amministrazione di sostegno, interdizione e inabilitazione",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "ordini_protezione",
+     "materia": "ordini di protezione contro gli abusi familiari",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "sfratto",
+     "materia": "sfratto",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "opposizione_esecuzione",
+     "materia": "opposizione all'esecuzione",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "fallimento",
+     "materia": "dichiarazione e revoca dei fallimenti",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "materia_corporativa",
+     "materia": "materia corporativa",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1, R.D. 12/1941"
+    },
+    {
+     "codice": "urgenza_dichiarata",
+     "materia": "cause la cui ritardata trattazione potrebbe produrre grave pregiudizio alle parti, con dichiarazione d'urgenza del presidente o del giudice",
+     "fonte": "art. 3 L. 742/1969; art. 92, co. 1 e 2, R.D. 12/1941"
+    }
+   ]
+  },
+  "nota_materia": "Materia non indicata: sospensione feriale applicata. Se la causa rientra tra le materie escluse (art. 3 L. 742/1969) passare `materia`.",
+  "scadenza_se_materia_esclusa": "2026-12-15"
+ },
+ "parcella_avvocato_civile": {
+  "valore_causa": 30000,
+  "scaglione": "fino a 52.000€",
+  "livello": "medio",
+  "fasi": [
+   {
+    "fase": "studio",
+    "importo": 1701
+   },
+   {
+    "fase": "introduttiva",
+    "importo": 1204
+   },
+   {
+    "fase": "istruttoria",
+    "importo": 1806
+   },
+   {
+    "fase": "decisionale",
+    "importo": 2905
+   }
+  ],
+  "totale_compenso": 7616,
+  "riferimento_normativo": "DM 55/2014 aggiornato DM 147/2022 — Parametri forensi contenzioso civile"
+ },
+ "compenso_mediatore_familiare": {
+  "n_incontri_totali": 4,
+  "primo_incontro": "gratuito (informativo)",
+  "incontri_a_pagamento": 3,
+  "complessita": "media",
+  "n_mediandi": 2,
+  "importo_per_incontro_e_per_mediando": 60,
+  "tariffa_incontro": 120,
+  "fonte_tariffa": "DM 151/2023 art. 8 c. 4-5",
+  "compenso_totale": 360,
+  "compenso_per_mediando": 180,
+  "spese_forfettarie_21pct": 75.6,
+  "totale_imponibile": 435.6,
+  "note": [
+   "Il primo incontro informativo e' gratuito in pendenza di procedura giudiziaria (art. 6 c. 10 lett. a DM 151/2023)",
+   "Compenso: 40 euro per incontro e per mediando x 1 / 1,5 / 2 secondo la complessita' (art. 8 c. 4-5)",
+   "Le spese forfettarie del 21% sono dovute in aggiunta al compenso (art. 8 c. 6); il compenso non le comprende (c. 1)",
+   "Oneri e contributi (IVA, cassa) restano esclusi; percorso tipico 8-12 incontri"
+  ],
+  "riferimento_normativo": "DM 27 ottobre 2023 n. 151, art. 8"
+ },
+ "contributo_unificato": {
+  "valore_causa": 30000,
+  "tipo_procedimento": "cognizione",
+  "grado": "primo",
+  "cu_base": 518,
+  "moltiplicatore": 1,
+  "importo_dovuto": 518,
+  "riferimento_normativo": "DPR 115/2002, art. 13 — Testo Unico Spese di Giustizia"
+ },
+ "danno_biologico_micro": {
+  "percentuale_invalidita": 5,
+  "eta_vittima": 40,
+  "punto_base": 988.45,
+  "coefficiente_grado": 1.5,
+  "valore_punto": 1260.27,
+  "riduzione_eta": 0.85,
+  "danno_permanente": 6301.37,
+  "danno_temporaneo": {
+   "itt": {
+    "giorni": 0,
+    "importo": 0
+   },
+   "itp_75": {
+    "giorni": 0,
+    "importo": 0
+   },
+   "itp_50": {
+    "giorni": 0,
+    "importo": 0
+   },
+   "itp_25": {
+    "giorni": 0,
+    "importo": 0
+   },
+   "totale": 0
+  },
+  "danno_base": 6301.37,
+  "personalizzazione_pct": 0,
+  "maggiorazione_morale": 0,
+  "totale_risarcimento": 6301.37,
+  "dettaglio_punti": [
+   {
+    "percentuale": 5,
+    "coefficiente": 1.5,
+    "valore_punto": 1260.27,
+    "punti": 5,
+    "formula": "valore punto (base x coefficiente x riduzione età) x punti"
+   }
+  ],
+  "riferimento_normativo": "Art. 139 Cod. Assicurazioni (D.Lgs. 209/2005) — DM 20/07/2026"
+ },
+ "calcolo_eredita": {
+  "massa_ereditaria": 300000,
+  "eredi": {
+   "coniuge": true,
+   "figli": 2
+  },
+  "quote": [
+   {
+    "erede": "coniuge",
+    "quota_legittima": "1/4",
+    "valore": 75000
+   },
+   {
+    "erede": "figlio_1",
+    "quota_legittima": "1/4",
+    "valore": 75000
+   },
+   {
+    "erede": "figlio_2",
+    "quota_legittima": "1/4",
+    "valore": 75000
+   }
+  ],
+  "quota_disponibile": 75000,
+  "percentuale_disponibile": "25.0%",
+  "riferimento_normativo": "Art. 536 ss. c.c. — Successione necessaria (legittima)"
+ },
+ "regime_forfettario": {
+  "ricavi": 40000,
+  "coefficiente_redditivita_pct": 78,
+  "reddito_lordo": 31200,
+  "contributi_inps_dedotti": 0,
+  "reddito_imponibile": 31200,
+  "aliquota_pct": 5,
+  "tipo_aliquota": "startup (primi 5 anni)",
+  "imposta_sostitutiva": 1560,
+  "reddito_netto": 38440,
+  "confronto_ordinario": {
+   "stima_irpef_addizionali": 8285.36,
+   "risparmio_forfettario": 6725.36
+  },
+  "riferimento_normativo": "Art. 1, commi 54-89, L. 190/2014 (mod. L. 208/2015, L. 145/2018)"
+ },
+ "indennita_licenziamento": {
+  "anni_servizio": 5,
+  "retribuzione_mensile": 2000,
+  "tipo": "indennitario",
+  "dimensione_azienda": "grande",
+  "minimo_mensilita": 6,
+  "massimo_mensilita": 36,
+  "importo_minimo": 12000,
+  "importo_massimo": 72000,
+  "criteri": [
+   "anzianità di servizio",
+   "numero dei dipendenti occupati",
+   "dimensioni dell'impresa",
+   "comportamento e condizioni delle parti"
+  ],
+  "dettaglio_formula": "forbice 6-36 mensilità × 2.000,00 € (datore sopra la soglia dell'art. 18 St. lav.: art. 3 co. 1); nessun moltiplicatore per anno di servizio dopo C.Cost. 194/2018",
+  "nota": "La misura dell'indennità è determinata dal giudice entro la forbice, tenendo conto dell'anzianità di servizio (5.0 anni) e degli altri criteri dell'art. 8 L. 604/1966: non esiste un importo calcolabile in anticipo. Il testo dell'art. 3 su Normattiva riporta ancora le parole «di importo pari a due mensilità ... per ogni anno di servizio», dichiarate illegittime da C.Cost. 194/2018 (vedi le note dell'articolo). Per la conciliazione agevolata dell'art. 6 vedi offerta_conciliativa().",
+  "riferimento_normativo": "D.Lgs. 23/2015 artt. 3 co. 1, 9 co. 1 — C.Cost. 194/2018, 118/2025 — art. 8 L. 604/1966"
+ },
+ "aumenti_riduzioni_pena": {
+  "pena_base_mesi": 24,
+  "limite_art_67": null,
+  "pena_risultante_mesi": 32,
+  "pena_risultante_formato": "2 anni e 8.0 mesi",
+  "recidiva_applicata": true,
+  "dettaglio": [
+   {
+    "step": "Pena base",
+    "mesi": 24
+   },
+   {
+    "step": "Recidiva semplice art. 99 c.p. (+1/3)",
+    "aumento_mesi": 8,
+    "mesi": 32
+   }
+  ],
+  "riferimento_normativo": "Artt. 63-69, 99 c.p."
+ },
+ "quorum_assembleari": {
+  "tipo_societa": "srl",
+  "tipo_delibera": "ordinaria",
+  "convocazione": "prima",
+  "ricorso_mercato_capitale_rischio": false,
+  "capitale_totale": 100000,
+  "capitale_presente": "non fornito",
+  "voti_favorevoli": "non fornito",
+  "percentuale_presente": "n/a",
+  "percentuale_favorevoli_su_presenti": "n/a",
+  "percentuale_favorevoli_su_totale": "n/a",
+  "quorum_costitutivo_prima_conv": "Almeno la metà del capitale sociale (art. 2479-bis co. 3 c.c.)",
+  "quorum_costitutivo_seconda_conv": "N/A: la s.r.l. non ha seconda convocazione per legge (l'atto costitutivo può prevederla)",
+  "quorum_costitutivo_unica_conv": "N/A: la s.r.l. non ha seconda convocazione per legge (l'atto costitutivo può prevederla)",
+  "quorum_deliberativo": "Maggioranza assoluta del capitale rappresentato (art. 2479-bis co. 3 c.c.)",
+  "raggiunto_costitutivo": false,
+  "raggiunto_deliberativo": false,
+  "delibera_valida": false,
+  "note": "L'atto costitutivo della s.r.l. può derogare ai quorum di legge. Per lo scioglimento la maggioranza delle modifiche discende dal rinvio dell'art. 2487 co. 1 c.c. Non vi è seconda convocazione legale.",
+  "riferimento_normativo": "Artt. 2479, 2479-bis, 2484, 2487 c.c."
+ },
+ "calcolo_sanzione_gdpr": {
+  "tipo_violazione": "art83_4",
+  "descrizione_violazione": "Violazioni degli obblighi del titolare e del responsabile (artt. 8, 11, 25-39), dell'organismo di certificazione (artt. 42-43) e dell'organismo di controllo (art. 41, par. 4) (art. 83(4) GDPR)",
+  "massimale": {
+   "euro": 10000000,
+   "pct_fatturato": 2,
+   "effettivo_euro": 10000000,
+   "descrizione": "Fino a 10.000.000€ o, per le imprese, 2% del fatturato mondiale totale annuo dell'esercizio precedente, se superiore"
+  },
+  "gravita": "bassa",
+  "punto_di_partenza_edpb": {
+   "fascia_gravita_pct": [
+    0,
+    10
+   ],
+   "rettifica_fatturato_pct": null,
+   "minimo": 0,
+   "massimo": 1000000
+  },
+  "range_stimato": {
+   "minimo": 0,
+   "massimo": 1000000,
+   "nota": "Fatturato non indicato: si applica il massimale fisso e non la rettifica dimensionale dell'EDPB (par. 65-66), che dipende dal fatturato dell'impresa."
+  },
+  "range_per_gravita": {
+   "bassa": {
+    "minimo": 0,
+    "massimo": 1000000
+   },
+   "media": {
+    "minimo": 1000000,
+    "massimo": 2000000
+   },
+   "alta": {
+    "minimo": 2000000,
+    "massimo": 10000000
+   }
+  },
+  "criteri_art83_2": [
+   {
+    "id": "a",
+    "criterio": "Natura, gravità e durata della violazione",
+    "parametro": "numero interessati, entità danno, durata, categorie dati"
+   },
+   {
+    "id": "b",
+    "criterio": "Carattere doloso o colposo della violazione",
+    "parametro": "intenzionalità, negligenza, errore scusabile"
+   },
+   {
+    "id": "c",
+    "criterio": "Misure adottate per attenuare il danno",
+    "parametro": "azioni correttive, notifiche, cooperazione con interessati"
+   },
+   {
+    "id": "d",
+    "criterio": "Grado di responsabilità (misure tecniche e organizzative)",
+    "parametro": "adeguatezza misure ex art. 25 e 32 GDPR"
+   },
+   {
+    "id": "e",
+    "criterio": "Precedenti violazioni",
+    "parametro": "recidiva, storico sanzioni, ammonimenti precedenti"
+   },
+   {
+    "id": "f",
+    "criterio": "Grado di cooperazione con l'autorità di controllo",
+    "parametro": "collaborazione durante indagini, trasparenza, tempestività"
+   },
+   {
+    "id": "g",
+    "criterio": "Categorie di dati personali interessate",
+    "parametro": "dati particolari (art. 9), dati giudiziari (art. 10), dati minori"
+   },
+   {
+    "id": "h",
+    "criterio": "Modo in cui l'autorità ha preso conoscenza della violazione",
+    "parametro": "autonotifica, reclamo, indagine d'ufficio, stampa"
+   },
+   {
+    "id": "i",
+    "criterio": "Rispetto di provvedimenti precedenti",
+    "parametro": "ottemperanza a ordini, prescrizioni, sanzioni precedenti"
+   },
+   {
+    "id": "j",
+    "criterio": "Adesione a codici di condotta o meccanismi di certificazione",
+    "parametro": "certificazioni ex art. 40-42, codici di condotta approvati"
+   },
+   {
+    "id": "k",
+    "criterio": "Eventuali altri fattori aggravanti o attenuanti applicabili alle circostanze del caso",
+    "parametro": "benefici finanziari conseguiti o perdite evitate, direttamente o indirettamente, quale conseguenza della violazione"
+   }
+  ],
+  "fattori_analisi": {
+   "aggravanti_rilevati": [],
+   "attenuanti_rilevati": [],
+   "precedenti": false,
+   "moltiplicatore_applicato": 1
+  },
+  "avvertenza": "Stima orientativa: punto di partenza secondo il metodo delle Linee guida EDPB 04/2022 (fascia di gravità, rettifica per fatturato), corretto con un moltiplicatore convenzionale del tool per aggravanti, attenuanti e precedenti (non previsto dall'EDPB, par. 71). La sanzione effettiva è determinata dal Garante caso per caso ai sensi dell'art. 83(2) GDPR. Gravità non indicata: assunta 'bassa' (0-10% del massimale applicabile); per violazioni di gravità media o alta indicare gravita='media' o 'alta'.",
+  "riferimento_normativo": "Art. 83 Reg. UE 2016/679 (GDPR) — Condizioni generali per l'imposizione di sanzioni amministrative pecuniarie; EDPB, Linee guida 04/2022 (v. 2.1), par. 60 e 65-66"
+ },
+ "rendimento_bot": {
+  "valore_nominale": 10000,
+  "prezzo_acquisto": 9800,
+  "giorni_scadenza": 180,
+  "plusvalenza_lorda": 200,
+  "imposta_sostitutiva_pct": 12.5,
+  "imposta": 25,
+  "commissione": 0,
+  "guadagno_netto": 175,
+  "esborso_totale": 9825,
+  "rendimento_lordo_annuo_pct": 4.1383,
+  "rendimento_netto_annuo_pct": 3.6118,
+  "rendimento_lordo_annuo_base_360_pct": 4.0816,
+  "rendimento_netto_annuo_base_360_pct": 3.5623,
+  "riferimento_normativo": "D.Lgs. 239/1996 — imposta sostitutiva 12,5% su titoli di Stato; D.M. 15/1/2015 (commissioni BOT)"
+ },
+ "conta_giorni": {
+  "data_inizio": "2026-01-01",
+  "data_fine": "2026-12-22",
+  "tipo": "calendario",
+  "giorni": 355,
+  "giorni_calendario_totali": 355,
+  "festivita_nel_periodo": [
+   {
+    "data": "2026-01-06",
+    "nome": "Epifania",
+    "giorno_settimana": "martedì"
+   },
+   {
+    "data": "2026-04-05",
+    "nome": "Pasqua",
+    "giorno_settimana": "domenica"
+   },
+   {
+    "data": "2026-04-06",
+    "nome": "Lunedì dell'Angelo",
+    "giorno_settimana": "lunedì"
+   },
+   {
+    "data": "2026-04-25",
+    "nome": "Festa della Liberazione",
+    "giorno_settimana": "sabato"
+   },
+   {
+    "data": "2026-05-01",
+    "nome": "Festa dei Lavoratori",
+    "giorno_settimana": "venerdì"
+   },
+   {
+    "data": "2026-06-02",
+    "nome": "Festa della Repubblica",
+    "giorno_settimana": "martedì"
+   },
+   {
+    "data": "2026-08-15",
+    "nome": "Ferragosto",
+    "giorno_settimana": "sabato"
+   },
+   {
+    "data": "2026-10-04",
+    "nome": "San Francesco d'Assisi",
+    "giorno_settimana": "domenica"
+   },
+   {
+    "data": "2026-11-01",
+    "nome": "Tutti i Santi",
+    "giorno_settimana": "domenica"
+   },
+   {
+    "data": "2026-12-08",
+    "nome": "Immacolata Concezione",
+    "giorno_settimana": "martedì"
+   }
+  ]
+ },
+ "genera_modello_atto": {
+  "errore": "Tipo atto 'precetto' non trovato nel catalogo",
+  "suggerimenti": [
+   {
+    "tipo_atto": "atto_di_precetto",
+    "descrizione": "Atto di precetto con intimazione di pagamento e calcolo interessi"
+   },
+   {
+    "tipo_atto": "preventivo_precetto",
+    "descrizione": "Preventivo atto di precetto: compensi fase studio/introduttiva"
+   }
+  ],
+  "nota": "Usare tipo_atto='catalogo' per l'elenco completo"
+ }
+}
