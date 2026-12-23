@@ -36,11 +36,13 @@ jobs:
   shell:
     needs: web
     # The shell on both platforms of the first version (Apple Silicon and Windows x64; lexcraft-core's spec §10.7).
+    # A pull request into develop runs Windows alone: GitHub has few Macs and a job waits long for one. macOS runs on
+    # develop after each merge and on the pull request into main, so nothing is released without it.
     name: Shell (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'develop' && '["windows-latest"]' || '["macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

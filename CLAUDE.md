@@ -134,4 +134,5 @@ npx tauri dev                                          # the window, on this com
   forward from M5 by Luca on 15 December 2026) run in the release workflow's `apple` job, with the secrets of the
   `apple` environment: `docs/plans/updater.md` §2a.
 - **Git flow** as in lexcraft-core: branch from `develop`, a pull request into `develop`, merged with a merge
-  commit at green CI; `main` holds releases.
+  commit at green CI; `main` holds releases. A pull request into `develop` is tried on Windows alone; macOS runs on
+  `develop` after the merge and on the pull request into `main`: look at `develop`'s run after merging.
