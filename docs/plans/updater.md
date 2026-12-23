@@ -108,7 +108,8 @@ Apple team (`8PDA788V8U`), so Gatekeeper names «Luca Pileri».
   4. puts the stapled app in the build's disk image (its layout kept), then signs, notarizes and staples the image;
   5. fails unless `codesign --verify --deep --strict`, `stapler validate` and `spctl --assess` pass for both, and
      Node keeps its JIT entitlement.
-  A busy disk is tried five times, then let go by force; every failed command is named and Apple's log is printed, so a
+  The app inside the finished image is checked too, before Apple sees it. A busy disk is tried five times, then let go
+  by force; every failed command is named and Apple's log is printed, so a
   stop can be read in the run (`scripts/tests/macos-notarize.test.mjs`, with stand-ins for the system's tools).
   A missing secret fails the job: a release is never published unsigned for macOS.
 - **The local build** signs the resources too when `APPLE_SIGNING_IDENTITY` is set (`beforeBundleCommand`), so a test

@@ -33,11 +33,25 @@ disk() {
   return 1
 }
 
-# The disk let go, by force after the attempts: what was copied is written out first, and Apple checks the image after.
+# An image mounted at $work/mnt, and its disk in $device.
+attach() {
+  local attached
+  attached=$(disk attach "$@" -nobrowse -noverify -noautoopen -mountpoint "$work/mnt")
+  device=$(awk '/^\/dev\// && !found { print $1; found = 1 }' <<< "$attached")
+  [ -n "$device" ] || { echo "[notarize] hdiutil attach named no disk: $attached" >&2; exit 1; }
+}
+
+# The disk let go, by force after the attempts, with what was copied written out first. One that went away on its own
+# after a refusal is let go too.
 detach() {
   sync
-  disk detach "$device" || hdiutil detach "$device" -force
+  disk detach "$device" || hdiutil detach "$device" -force || gone
   device=
+}
+gone() {
+  local disks
+  disks=$(hdiutil info) || return 1
+  ! grep -qE "^$device([[:space:]]|\$)" <<< "$disks"
 }
 
 # Apple's verdict, not notarytool's exit code: it exits 0 for an Invalid submission too. Its answer is printed when it
@@ -80,14 +94,17 @@ COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "$out/$(basename "$archive")" -C "
 #    place of the unsigned one; then signed, notarized and stapled itself.
 disk convert "$dmg" -format UDRW -ov -o "$work/rw.dmg"
 disk resize -size 2g "$work/rw.dmg"
-attached=$(disk attach "$work/rw.dmg" -nobrowse -noverify -noautoopen -mountpoint "$work/mnt")
-device=$(awk '/^\/dev\// && !found { print $1; found = 1 }' <<< "$attached")
-[ -n "$device" ] || { echo "[notarize] hdiutil attach named no disk: $attached" >&2; exit 1; }
+attach "$work/rw.dmg"
 rm -rf "$work/mnt/LexCraft.app"
 ditto "$app" "$work/mnt/LexCraft.app"
 detach
 image="$out/$(basename "$dmg")"
 disk convert "$work/rw.dmg" -format UDZO -imagekey zlib-level=9 -ov -o "$image"
+# The app as the lawyer will find it in the image: whole, with its signature and Apple's ticket.
+attach "$image" -readonly
+codesign --verify --deep --strict "$work/mnt/LexCraft.app"
+xcrun stapler validate "$work/mnt/LexCraft.app"
+detach
 sign "$image"
 notarize "$image"
 xcrun stapler staple "$image"
