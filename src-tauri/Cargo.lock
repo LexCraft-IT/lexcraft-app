@@ -2163,6 +2163,7 @@ dependencies = [
  "apple-native-keyring-store",
  "getrandom 0.4.3",
  "keyring-core",
+ "rfd",
  "serde_json",
  "sha2 0.10.9",
  "tauri",

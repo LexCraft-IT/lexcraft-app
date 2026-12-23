@@ -31,8 +31,11 @@
     look is answered by that look; nothing is downloaded twice, and no look starts while an update waits or is installed.
   - It only looks: the address, the signature's checks and the install after «Riavvia ora» are the same.
   - **A dialog the lawyer has not seen is no answer.** A sheet shown while the page loads was answered by itself
-    (measured, 13 December 2026): an answer to the prompt within a second does not count, and the dialog is shown again,
-    three times in all. The same for a notice closed within 0.3 s.
+    (measured, 13 December 2026): an answer within 0.3 s, sooner than a hand, does not count, and the dialog is
+    shown again, three times in all. «Riavvia ora» counts from 0.5 s, so the second click of a double one never restarts.
+    One prompt at a time. On macOS, with the window hidden, a notification takes the prompt's place: there the system
+    draws the dialog, and what Escape answers is not documented.
+    The buttons cannot be held inactive meanwhile: the dialog library gives no way to reach them.
 - **Download.**
   - The archive is downloaded in the background, then its signature is checked (`Update::download`).
   - It is written to the app's cache folder as `update-<version>.bin` and released from memory. Holding about 50 MB in
@@ -43,8 +46,8 @@
     - nothing is shown.
 - **The prompt.** By itself, once per version:
   - a dialog: «È pronta una nuova versione di LexCraft (X.Y.Z). Riavvia per aggiornare: il lavoro salvato resta.»;
-  - its buttons: «Più tardi», «Riavvia ora» and «Annulla». Return presses the first and Escape the third, so only a
-    click on «Riavvia ora» restarts, even when the prompt comes while the lawyer is writing;
+  - its buttons: «Più tardi» (what Return presses) and «Riavvia ora». A dismissed prompt is «Più tardi»; only a click
+    on «Riavvia ora» restarts, even when the prompt comes while the lawyer is writing;
   - the item «Riavvia per aggiornare a X.Y.Z…» in the Impostazioni menu, and on Windows in the tray's menu too. It is
     added once and only renamed for a newer version, and it stays until the restart;
   - «Più tardi» closes the dialog, and the item stays.

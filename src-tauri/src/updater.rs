@@ -5,11 +5,13 @@
 // click is answered; clicks and the timer share one look at a time (`Desk`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::menu::{MenuItem, MenuItemKind};
 use tauri::{AppHandle, Manager, Wry};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Error, Update, Updater, UpdaterExt};
 
 /// The Impostazioni submenu's id (main.rs), where the restart item goes.
@@ -189,6 +191,8 @@ pub struct Pending {
     /// Where updates are kept, set by `start`; None inside when the system gives no cache folder. Not set: the app runs
     /// from where it cannot be replaced, and never looks.
     folder: OnceLock<Option<PathBuf>>,
+    /// The prompt is on the screen: another click brings the window forward, never a second prompt.
+    offering: AtomicBool,
     /// The «Riavvia per aggiornare» items already shown (the app menu's; on Windows the tray's too): their text is
     /// changed for a newer version, never a second item added.
     items: Mutex<Vec<MenuItem<Wry>>>,
@@ -440,48 +444,90 @@ impl Shown<'_> {
         }
     }
 
-    /// «Riavvia ora» or not (`OFFER_BUTTONS`), on a thread of its own.
+    /// «Più tardi / Riavvia ora», on a thread of its own, one at a time. On macOS a prompt without a window goes through
+    /// the system, where what Escape answers is not documented: with the window hidden, a notification says it instead.
     fn offer(&self, version: &str) {
+        if cfg!(target_os = "macos") && self.window().is_none() {
+            let words = format!("È pronta LexCraft {version}. Per aggiornare: menu Impostazioni, «Riavvia per aggiornare».");
+            let _ = self.0.notification().builder().title("LexCraft").body(words).show();
+            return;
+        }
+        if self.0.state::<Pending>().offering.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let (app, version) = (self.0.clone(), version.to_owned());
         std::thread::spawn(move || {
-            let [later, restart, dismiss] = OFFER_BUTTONS;
-            let answer = read_answer(HASTY, RETRY_PAUSE, || {
-                Shown(&app)
-                    .dialog(format!(
-                        "È pronta una nuova versione di LexCraft ({version}). Riavvia per aggiornare: il lavoro salvato resta.\n\nPuoi farlo anche più tardi dal menu Impostazioni."
-                    ))
-                    .buttons(MessageDialogButtons::YesNoCancelCustom(later.into(), restart.into(), dismiss.into()))
-                    .blocking_show_with_result()
-            });
-            if answer.is_some_and(|answer| crate::mcp::accepted(&answer, &OFFER_BUTTONS)) {
+            let answer = read_answer(RETRY_PAUSE, offer_counts, || ask_restart(&app, &version));
+            app.state::<Pending>().offering.store(false, Ordering::SeqCst);
+            if answer.is_some_and(|answer| restarts(&answer)) {
                 install(&app);
             }
         });
     }
 }
 
-/// The prompt's buttons, as `mcp::CONSENT_BUTTONS`: Return presses the first, so it is the one that does nothing (the
-/// lawyer may be writing when the prompt comes); Escape answers the third, since the plugin turns a dismissed two-button
-/// dialog into its second label. Only a click on the second restarts.
-const OFFER_BUTTONS: [&str; 3] = ["Più tardi", "Riavvia ora", "Annulla"];
-/// Less than it takes to read the prompt (as `mcp::HASTY`).
-const HASTY: Duration = Duration::from_millis(1000);
-/// Less than it takes a hand to close a notice.
+/// The prompt's buttons. Return presses the first, so it is the one that does nothing: the lawyer may be writing when
+/// the prompt comes.
+const OFFER_BUTTONS: [&str; 2] = ["Più tardi", "Riavvia ora"];
+
+/// Only a click on «Riavvia ora»: a dismissed prompt is `Cancel`.
+fn restarts(answer: &rfd::MessageDialogResult) -> bool {
+    matches!(answer, rfd::MessageDialogResult::Custom(label) if label == OFFER_BUTTONS[1])
+}
+
+/// The prompt, straight from rfd, the library under the dialog plugin: the plugin turns a dismissed two-button dialog
+/// into its second label, which here restarts (`mcp::CONSENT_BUTTONS` needs a third button for that). Opened on the main
+/// thread, as the plugin does; blocks the caller's until the answer.
+fn ask_restart(handle: &AppHandle, version: &str) -> rfd::MessageDialogResult {
+    let [later, restart] = OFFER_BUTTONS;
+    let words = format!(
+        "È pronta una nuova versione di LexCraft ({version}). Riavvia per aggiornare: il lavoro salvato resta.\n\nPuoi farlo anche più tardi dal menu Impostazioni."
+    );
+    let (answered, answer) = std::sync::mpsc::channel();
+    let app = handle.clone();
+    let _ = handle.run_on_main_thread(move || {
+        let window = Shown(&app).window();
+        if cfg!(target_os = "macos") && window.is_none() {
+            // Hidden meanwhile: no answer (see `offer`).
+            return;
+        }
+        let mut dialog = rfd::AsyncMessageDialog::new()
+            .set_title("LexCraft")
+            .set_description(words)
+            .set_level(rfd::MessageLevel::Info)
+            .set_buttons(rfd::MessageButtons::OkCancelCustom(later.into(), restart.into()));
+        if let Some(window) = window {
+            dialog = dialog.set_parent(&window);
+        }
+        let shown = dialog.show();
+        std::thread::spawn(move || answered.send(tauri::async_runtime::block_on(shown)));
+    });
+    answer.recv().unwrap_or(rfd::MessageDialogResult::Cancel)
+}
+
+/// Sooner than a hand can answer: the dialog answered by itself.
 const AT_ONCE: Duration = Duration::from_millis(300);
+/// The longest double click of either system, by default: its second click may land on «Riavvia ora».
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// The page may be loading: a moment before a dialog is shown again.
 const RETRY_PAUSE: Duration = Duration::from_millis(1000);
 
-/// The answer to a dialog the lawyer had the time to see. A sheet shown while the page loads was answered by itself with
-/// its first button (measured, 13 December 2026, scrapers.rs): an answer sooner than `hasty` is not one, and the dialog
-/// is shown again, three times in all. None when no answer counts.
-fn read_answer<T>(hasty: Duration, pause: Duration, mut show: impl FnMut() -> T) -> Option<T> {
+/// Whether an answer to the prompt is the lawyer's: a quick «Più tardi» is, and is never asked again.
+fn offer_counts(answer: &rfd::MessageDialogResult, after: Duration) -> bool {
+    after >= if restarts(answer) { DOUBLE_CLICK } else { AT_ONCE }
+}
+
+/// The answer to a dialog the lawyer saw. A sheet shown while the page loads was answered by itself with its first
+/// button (measured, 13 December 2026, scrapers.rs): an answer that does not count shows the dialog again, three times
+/// in all. None when no answer counts.
+fn read_answer<T>(pause: Duration, counts: impl Fn(&T, Duration) -> bool, mut show: impl FnMut() -> T) -> Option<T> {
     for turn in 0..3 {
         if turn > 0 {
             std::thread::sleep(pause);
         }
         let shown_at = std::time::Instant::now();
         let answer = show();
-        if shown_at.elapsed() >= hasty {
+        if counts(&answer, shown_at.elapsed()) {
             return Some(answer);
         }
     }
@@ -491,7 +537,7 @@ fn read_answer<T>(hasty: Duration, pause: Duration, mut show: impl FnMut() -> T)
 impl Voice for Shown<'_> {
     fn say(&self, words: String) {
         let app = self.0.clone();
-        std::thread::spawn(move || read_answer(AT_ONCE, RETRY_PAUSE, || Shown(&app).dialog(words.clone()).blocking_show()));
+        std::thread::spawn(move || read_answer(RETRY_PAUSE, |_, after| after >= AT_ONCE, || Shown(&app).dialog(words.clone()).blocking_show()));
     }
 
     fn ready(&self, version: &str, announce: bool) {
@@ -686,23 +732,28 @@ mod tests {
     }
 
     #[test]
-    fn only_a_click_on_restart_that_had_time_to_be_read_installs() {
-        use tauri_plugin_dialog::MessageDialogResult as R;
-        assert_eq!(OFFER_BUTTONS, ["Più tardi", "Riavvia ora", "Annulla"]);
-        for (answer, yes) in [(R::Custom("Più tardi".into()), false), (R::Custom("Riavvia ora".into()), true), (R::Custom("Annulla".into()), false), (R::Cancel, false), (R::Ok, false), (R::Yes, false), (R::No, false)] {
-            assert_eq!(crate::mcp::accepted(&answer, &OFFER_BUTTONS), yes, "{answer:?}");
+    fn only_a_click_on_restart_installs_and_a_quick_later_is_not_asked_again() {
+        use rfd::MessageDialogResult as R;
+        assert_eq!(OFFER_BUTTONS, ["Più tardi", "Riavvia ora"]);
+        let (later, restart) = (R::Custom("Più tardi".into()), R::Custom("Riavvia ora".into()));
+        assert!(restarts(&restart));
+        for other in [&later, &R::Cancel, &R::Ok, &R::Yes, &R::No] {
+            assert!(!restarts(other), "{other:?}");
         }
-        // Answered by itself, always: shown three times, and no answer counts.
+        let ms = Duration::from_millis;
+        for (answer, after, counts) in [(&later, 20, false), (&later, 350, true), (&R::Cancel, 350, true), (&restart, 350, false), (&restart, 600, true)] {
+            assert_eq!(offer_counts(answer, ms(after)), counts, "{answer:?} after {after} ms");
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_answers_by_itself_is_shown_three_times_at_most() {
         let mut shown = 0;
-        assert_eq!(read_answer(Duration::from_secs(5), Duration::ZERO, || shown += 1), None);
+        assert_eq!(read_answer(Duration::ZERO, |_, _| false, || shown += 1), None);
         assert_eq!(shown, 3);
-        // By itself once, then by the lawyer.
         let mut shown = 0;
-        let answer = read_answer(Duration::from_millis(40), Duration::ZERO, || {
+        let answer = read_answer(Duration::ZERO, |turn, _| *turn == 2, || {
             shown += 1;
-            if shown == 2 {
-                std::thread::sleep(Duration::from_millis(60));
-            }
             shown
         });
         assert_eq!(answer, Some(2));
