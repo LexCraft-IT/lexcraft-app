@@ -7,7 +7,7 @@
 # Environment: APPLE_SIGNING_IDENTITY (a Developer ID Application identity in a keychain codesign can reach),
 # APPLE_API_KEY (the key's ID), APPLE_API_ISSUER and APPLE_API_KEY_PATH (the .p8 file) for notarytool.
 set -Eeuo pipefail
-# No step fails in silence: the 0.5.0 stopped here with an exit code and nothing else.
+# No step fails in silence: the 0.5.0 stopped at a detach with an exit code and nothing else.
 trap 'echo "[notarize] failed: $BASH_COMMAND" >&2' ERR
 
 archive=$1 dmg=$2 out=$3
@@ -21,8 +21,9 @@ mkdir -p "$out"
 
 sign() { codesign --force --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp "$@"; }
 
-# hdiutil, tried again while the system still holds a disk («Resource busy»: Spotlight or the antivirus reading it).
-# Its messages are kept: with -quiet it hides its errors too.
+# hdiutil, tried again: on GitHub's Macs the detach waits for the app just copied (450 MB) to be written out and gives up
+# after 120 seconds («timeout for DiskArbitration expired»), six times out of ten when it was tried on 23 December 2026;
+# and a disk can be busy. Its messages are kept: with -quiet it hides its errors too.
 disk() {
   local try
   for try in 1 2 3 4 5; do
