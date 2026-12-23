@@ -108,6 +108,9 @@ Apple team (`8PDA788V8U`), so Gatekeeper names «Luca Pileri».
   4. puts the stapled app in the build's disk image (its layout kept), then signs, notarizes and staples the image;
   5. fails unless `codesign --verify --deep --strict`, `stapler validate` and `spctl --assess` pass for both, and
      Node keeps its JIT entitlement.
+  The app inside the finished image is checked too, before Apple sees it. A busy disk is tried five times, then let go
+  by force; every failed command is named and Apple's log is printed, so a
+  stop can be read in the run (`scripts/tests/macos-notarize.test.mjs`, with stand-ins for the system's tools).
   A missing secret fails the job: a release is never published unsigned for macOS.
 - **The local build** signs the resources too when `APPLE_SIGNING_IDENTITY` is set (`beforeBundleCommand`), so a test
   build on the owner's Mac can be notarized with the same identity.
@@ -128,6 +131,32 @@ Apple team (`8PDA788V8U`), so Gatekeeper names «Luca Pileri».
   refuses files with other names.
 - `gh release create <tag> --verify-tag` publishes, as a normal release, the `.dmg`, the NSIS `.exe`, the macOS
   archive, the signatures and `latest.json`.
+
+### 2b. The two approvals, from the phone
+
+Guglielmo gives both approvals of a release. A session may push the tag and follow the run; it never approves.
+
+The run stops twice, and the second request comes only after the first job has finished:
+
+| Stop | When, about | What the approval lets out |
+|---|---|---|
+| `apple` | 15–30 minutes after the tag, when both builds are done; longer when GitHub has no Mac free | the Developer ID and the notarization key (§2a) |
+| `updater` | about 10 minutes after the first approval | the key that signs the updates of every installed app; the release is published right after |
+
+**Once, on the phone.** In the GitHub app: Profile, the gear, Notifications («Configure Notifications» on Android), and
+turn on the requests to approve a deployment. Until one has been seen to arrive, do not count on it: the session sends
+the run's link at each stop.
+
+**At each stop:**
+1. Open the link of the run, from the session's message or from the notification. If the GitHub app shows no button to
+   approve, open the same link in the phone's browser, signed in to GitHub.
+2. Check three things: the run is «Release» of `LexCraft-IT/lexcraft-app`; its tag is the version you agreed to
+   publish; the jobs before the stop are green.
+3. **Review deployments**, tick the environment (`apple` the first time, `updater` the second), **Approve and deploy**.
+
+If a request comes for a release you did not agree to, choose **Reject**: the run fails and nothing is released. Then
+ask who pushed the tag. After a reject at `updater`, delete the run's artifacts too: the app signed with the Developer ID
+is already among them, for a week, and the repository is public.
 
 **Actions.** Every action is pinned to a full SHA, and no cache is restored. There is no third-party release
 action. `permissions: contents: read` applies at the top.
@@ -178,6 +207,12 @@ The same instructions set the tag ruleset and the `updater` environment with its
   - Whether macOS's «Gestione app» (App Management) lets an ad-hoc app replace itself in `/Applications` is to be
     seen in the first test (step 4).
   - An archive the app downloads itself carries no quarantine flag, so there is no second «Apri comunque».
+- **Windows, with an AI application open.** Its MCP process runs the installed `node.exe`, and a calculator the installed
+  Python, and Windows does not let a running program be written over. `src-tauri/windows/hooks.nsh` closes, before anything
+  is copied or removed, the app's `node.exe` and what runs from its `python` folder, known by their whole path, and no other
+  program, even in that folder: the uninstaller runs there too when the installer starts it. It is the new version's
+  installer that does it (an update never runs the old one's uninstaller), so it holds for the versions already out. The AI
+  application starts its process again by itself, or when it is reopened. `scripts/windows-update-flow.mjs` tries it in CI.
 - **Windows.** The installer the app downloads itself has no Mark of the Web, so SmartScreen does not ask.
 
 ## 6. Open points for Alfred and Guglielmo

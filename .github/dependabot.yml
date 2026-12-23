@@ -1,0 +1,13 @@
+# The workflows' actions are pinned to a commit, so that a tag moved to other code does not enter by itself; this proposes
+# the new releases, in one pull request a week into the default branch.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+    commit-message:
+      prefix: ci

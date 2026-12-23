@@ -20,9 +20,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+      - run: sh scripts/ci/check_instruction_size.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+      # The notarization script against stand-ins (a busy disk, a refusal): it needs a Unix shell, so Windows skips it.
+      - run: node --test scripts/tests/macos-notarize.test.mjs
       - run: node scripts/build-resources.mjs --only=web
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -34,11 +37,13 @@ jobs:
   shell:
     needs: web
     # The shell on both platforms of the first version (Apple Silicon and Windows x64; lexcraft-core's spec §10.7).
+    # A pull request into develop runs Windows alone: GitHub has few Macs and a job waits long for one. macOS runs on
+    # develop after each merge and on the pull request into main, so nothing is released without it.
     name: Shell (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && github.base_ref == 'develop' && '["windows-latest"]' || '["macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -130,6 +135,11 @@ jobs:
           "$app/Contents/MacOS/node" core/apps/server/scripts/local-flow.mjs
           "$app/Contents/MacOS/node" scripts/mcp-flow.mjs "$app/Contents/Resources"
           "$app/Contents/MacOS/node" scripts/legal-it-flow.mjs "$app/Contents/Resources"
+      # An update while an AI application is using LexCraft: the installed Node and Python are running, and Windows does not
+      # let a running program be written over (src-tauri/windows/hooks.nsh).
+      - name: The update with an AI application open (Windows)
+        if: runner.os == 'Windows'
+        run: node scripts/windows-update-flow.mjs
       - name: Sizes
         shell: bash
         run: |
