@@ -33,8 +33,7 @@
   - **A dialog the lawyer has not seen is no answer.** A sheet shown while the page loads was answered by itself
     (measured, 13 December 2026): an answer within 0.3 s, sooner than a hand, does not count, and the dialog is
     shown again, three times in all. «Riavvia ora» counts from 0.5 s, so the second click of a double one never restarts.
-    One prompt at a time. On macOS, with the window hidden, a notification takes the prompt's place: there the system
-    draws the dialog, and what Escape answers is not documented.
+    One dialog at a time, the prompt always on the window: with the window hidden, a notification takes its place.
     The buttons cannot be held inactive meanwhile: the dialog library gives no way to reach them.
 - **Download.**
   - The archive is downloaded in the background, then its signature is checked (`Update::download`).

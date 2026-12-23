@@ -193,6 +193,8 @@ pub struct Pending {
     folder: OnceLock<Option<PathBuf>>,
     /// The prompt is on the screen: another click brings the window forward, never a second prompt.
     offering: AtomicBool,
+    /// Held while a dialog of a look is open: the next waits, so its answer is timed from when it is seen.
+    screen: Mutex<()>,
     /// The «Riavvia per aggiornare» items already shown (the app menu's; on Windows the tray's too): their text is
     /// changed for a newer version, never a second item added.
     items: Mutex<Vec<MenuItem<Wry>>>,
@@ -444,10 +446,11 @@ impl Shown<'_> {
         }
     }
 
-    /// «Più tardi / Riavvia ora», on a thread of its own, one at a time. On macOS a prompt without a window goes through
-    /// the system, where what Escape answers is not documented: with the window hidden, a notification says it instead.
+    /// «Più tardi / Riavvia ora», on a thread of its own, one at a time, always on the window: without one macOS draws the prompt
+    /// itself, and what Escape answers there is not documented; on Windows the window, once opened, could cover it. With
+    /// the window hidden, a notification says it instead.
     fn offer(&self, version: &str) {
-        if cfg!(target_os = "macos") && self.window().is_none() {
+        if self.window().is_none() {
             let words = format!("È pronta LexCraft {version}. Per aggiornare: menu Impostazioni, «Riavvia per aggiornare».");
             let _ = self.0.notification().builder().title("LexCraft").body(words).show();
             return;
@@ -457,7 +460,11 @@ impl Shown<'_> {
         }
         let (app, version) = (self.0.clone(), version.to_owned());
         std::thread::spawn(move || {
-            let answer = read_answer(RETRY_PAUSE, offer_counts, || ask_restart(&app, &version));
+            let answer = {
+                let pending = app.state::<Pending>();
+                let _one = pending.screen.lock().unwrap_or_else(|broken| broken.into_inner());
+                read_answer(RETRY_PAUSE, offer_counts, || ask_restart(&app, &version))
+            };
             app.state::<Pending>().offering.store(false, Ordering::SeqCst);
             if answer.is_some_and(|answer| restarts(&answer)) {
                 install(&app);
@@ -486,20 +493,15 @@ fn ask_restart(handle: &AppHandle, version: &str) -> rfd::MessageDialogResult {
     let (answered, answer) = std::sync::mpsc::channel();
     let app = handle.clone();
     let _ = handle.run_on_main_thread(move || {
-        let window = Shown(&app).window();
-        if cfg!(target_os = "macos") && window.is_none() {
-            // Hidden meanwhile: no answer (see `offer`).
-            return;
-        }
-        let mut dialog = rfd::AsyncMessageDialog::new()
+        // Hidden meanwhile: no answer (see `offer`).
+        let Some(window) = Shown(&app).window() else { return };
+        let shown = rfd::AsyncMessageDialog::new()
             .set_title("LexCraft")
             .set_description(words)
             .set_level(rfd::MessageLevel::Info)
-            .set_buttons(rfd::MessageButtons::OkCancelCustom(later.into(), restart.into()));
-        if let Some(window) = window {
-            dialog = dialog.set_parent(&window);
-        }
-        let shown = dialog.show();
+            .set_buttons(rfd::MessageButtons::OkCancelCustom(later.into(), restart.into()))
+            .set_parent(&window)
+            .show();
         std::thread::spawn(move || answered.send(tauri::async_runtime::block_on(shown)));
     });
     answer.recv().unwrap_or(rfd::MessageDialogResult::Cancel)
@@ -537,7 +539,11 @@ fn read_answer<T>(pause: Duration, counts: impl Fn(&T, Duration) -> bool, mut sh
 impl Voice for Shown<'_> {
     fn say(&self, words: String) {
         let app = self.0.clone();
-        std::thread::spawn(move || read_answer(RETRY_PAUSE, |_, after| after >= AT_ONCE, || Shown(&app).dialog(words.clone()).blocking_show()));
+        std::thread::spawn(move || {
+            let pending = app.state::<Pending>();
+            let _one = pending.screen.lock().unwrap_or_else(|broken| broken.into_inner());
+            read_answer(RETRY_PAUSE, |_, after| after >= AT_ONCE, || Shown(&app).dialog(words.clone()).blocking_show());
+        });
     }
 
     fn ready(&self, version: &str, announce: bool) {
