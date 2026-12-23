@@ -47,7 +47,8 @@ npx tauri dev                                          # the window, on this com
   origin, and external links open in the system browser (lexcraft-core's spec §6: cookies ignore ports).
 - **Updates (G-673)** exist only in a build of the release workflow (`LEXCRAFT_UPDATES=1`), on a tag from `main`.
   The updater's private key is a secret of the GitHub environment `updater`; only its public key is in
-  `tauri.conf.json`. Nothing is installed without the lawyer's click. `scripts/tests/updater.test.mjs` holds the
+  `tauri.conf.json`. Nothing is installed without the lawyer's click. «Cerca aggiornamenti…» (menu, tray, the page's line
+  `LEXCRAFT_UPDATES_CHECK`) only looks, and one look runs at a time (`updater::Desk`). `scripts/tests/updater.test.mjs` holds the
   configuration and the workflow to `docs/plans/updater.md`.
 - **Secrets.** The database key lives in the system's keychain (macOS) or Credential Manager (Windows) and is
   written only to the local server's stdin, with the launch secret. Never to a file, a log or the environment.

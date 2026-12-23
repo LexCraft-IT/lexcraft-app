@@ -254,6 +254,12 @@ fn server_command(paths: &Paths) -> Command {
     // which the server's /version gives the web; never one from the environment the shell was started from.
     command.env("LEXCRAFT_APP_VERSION", env!("CARGO_PKG_VERSION"));
     command.env("LEXCRAFT_APP_BUILT", env!("LEXCRAFT_BUILD_DATE"));
+    // Whether this build updates itself: the page then shows «Cerca aggiornamenti» (`LEXCRAFT_UPDATES_CHECK`).
+    if crate::updater::enabled() {
+        command.env("LEXCRAFT_APP_UPDATES", "1");
+    } else {
+        command.env_remove("LEXCRAFT_APP_UPDATES");
+    }
     command
 }
 
@@ -455,6 +461,8 @@ mod tests {
     fn the_server_is_told_the_apps_version_and_build_day() {
         let command = server_command(&test_paths(None));
         assert_eq!(env_of(&command, "LEXCRAFT_APP_VERSION"), Some(Some(env!("CARGO_PKG_VERSION").to_owned())));
+        // A test build has no updates, whatever the environment says.
+        assert_eq!(env_of(&command, "LEXCRAFT_APP_UPDATES"), Some(None));
         let built = env_of(&command, "LEXCRAFT_APP_BUILT").flatten().expect("the build day");
         assert_eq!(built.len(), 10);
         assert!(built.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() }), "{built}");

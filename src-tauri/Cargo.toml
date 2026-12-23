@@ -27,6 +27,10 @@ serde_json = { version = "=1.0.154", features = ["preserve_order"] }
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 sha2 = "=0.10.9"
 
+[dev-dependencies]
+# The mock runtime, for the updater's looks against a local server (updater.rs); not in the app that is built.
+tauri = { version = "=2.12.7", features = ["test"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The login keychain; the protected (data-protection) store needs a provisioning profile, checked with signing in M5.
 apple-native-keyring-store = { version = "=1.0.2", features = ["keychain"] }
