@@ -23,6 +23,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+      # The notarization script against stand-ins (a busy disk, a refusal): it needs a Unix shell, so Windows skips it.
+      - run: node --test scripts/tests/macos-notarize.test.mjs
       - run: node scripts/build-resources.mjs --only=web
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
