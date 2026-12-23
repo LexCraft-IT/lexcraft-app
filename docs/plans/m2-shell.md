@@ -23,7 +23,7 @@ and every CI action is pinned to a full SHA.
 | `scripts/fetch-node.mjs` | downloads Node's official binary for each target triple, pinned to one version, and checks it against the release's signed `SHASUMS256.txt` |
 | `scripts/build-resources.mjs` | runs `core/apps/server`'s `npm run build:local` and `web/`'s build into `src-tauri/resources/{server,web}` |
 | `scripts/check-pins.sh` | refuses a submodule that is not at a release tag (as the core's `check_pins.sh`) |
-| `.github/workflows/ci.yml` | jobs on `macos-latest` and `windows-latest`: Rust tests, resources, `tauri build`, artifacts; Windows also runs the UI smoke test |
+| `.github/workflows/ci.yml` | jobs on `macos-latest` and `windows-latest` (a pull request into `develop`: Windows alone): Rust tests, resources, `tauri build`, artifacts; Windows also runs the UI smoke test |
 | `docs/` | this plan, the testers' note for internal builds, the security notes |
 | `CLAUDE.md`, `README.md`, `LICENSE` | the map and the rules, as in the other repositories |
 
