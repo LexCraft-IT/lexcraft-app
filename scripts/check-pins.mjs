@@ -45,7 +45,7 @@ for (const sub of ['core', 'mcp', 'web', 'legal-it']) {
 }
 
 // A source suspended in the package (`SUSPENDED_SOURCES`, src-tauri/src/scrapers.rs) stays silent only if the pinned core
-// reads SOURCES_OFF and has a reader of that name: an older core, or a name misspelt, would go on asking the source.
+// can suspend it (`SUSPENDABLE_SOURCES`): an older core would go on asking the source, a name it does not know stops the reader.
 const suspended = readFileSync(path.join(root, 'src-tauri/src/scrapers.rs'), 'utf8')
   .match(/^const SUSPENDED_SOURCES: &str = "([^"]*)";$/m);
 if (!suspended) {
@@ -53,15 +53,12 @@ if (!suspended) {
   failed = true;
 }
 for (const name of (suspended?.[1] ?? '').split(',').map((part) => part.trim()).filter(Boolean)) {
-  const holds = (text) => {
-    try {
-      return git('core', 'grep', '-l', '-F', text, 'HEAD', '--', 'services/visualex/visualex_api') !== '';
-    } catch { // git grep: nothing found
-      return false;
-    }
-  };
-  const ok = holds('SOURCES_OFF') && holds(`source="${name}"`);
-  console[ok ? 'log' : 'error'](`${ok ? 'ok' : 'NOT OK'} ${name} suspended${ok ? '' : ': the pinned core does not know the switch or the source'}`);
+  let known = '';
+  try {
+    known = git('core', 'grep', '-h', '^SUSPENDABLE_SOURCES = ', 'HEAD', '--', 'services/visualex/visualex_api/tools/config.py');
+  } catch { /* git grep: nothing found, a core without the switch */ }
+  const ok = known.includes(`"${name}"`);
+  console[ok ? 'log' : 'error'](`${ok ? 'ok' : 'NOT OK'} ${name} suspended${ok ? '' : ': the pinned core cannot suspend it'}`);
   failed ||= !ok;
 }
 process.exit(failed ? 1 : 0);
