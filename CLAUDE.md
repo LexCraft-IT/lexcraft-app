@@ -33,7 +33,7 @@ lexcraft-mcp at a release tag.
 ## Commands
 
 ```bash
-git submodule update --init                            # core/, mcp/ and web/ at their pins (not recursive)
+git submodule update --init                            # core/, mcp/, web/ and legal-it/ at their pins (not recursive)
 npm ci && npm test                                     # the configuration's invariants
 node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/fetch-python.mjs && node scripts/build-resources.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -89,8 +89,8 @@ npx tauri dev                                          # the window, on this com
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
 - **The AI applications' connection to Work (T145)** is the shell's, never the page's: the local server writes
-  `LEXCRAFT_MCP_CONNECT request=<id> client=<claude-desktop|claude-code|other> access=<full|read>` when the lawyer asks
-  in the page, and the shell asks him in a native dialog (the three application names are fixed Italian labels, never
+  `LEXCRAFT_MCP_CONNECT request=<id> client=<claude-desktop|claude-code|cursor|vscode|windsurf|codex|gemini|lm-studio|other> access=<full|read>` when the lawyer asks
+  in the page, and the shell asks him in a native dialog (the applications' names are fixed Italian labels, never
   text from the line; one dialog at a time, a second request is denied). The dialog's buttons are «Non collegare»
   (first: what Return presses), «Collega» (the only yes) and «Annulla» (what Escape answers): the dialog plugin cannot
   name a default button, and it turns a dismissed two-button dialog into its second label, so `mcp::accepted` takes
