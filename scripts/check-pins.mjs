@@ -5,6 +5,7 @@
 // named here again may sit at a commit of its `develop`, for a time, with the reason written beside it.
 //   node scripts/check-pins.mjs
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -41,5 +42,23 @@ for (const sub of ['core', 'mcp', 'web', 'legal-it']) {
   }
   console.error(`NOT OK ${sub} at ${head.slice(0, 12)}: not a release tag${DEVELOP_ALLOWED.has(sub) ? ' nor a commit of develop' : ''}`);
   failed = true;
+}
+
+// A source suspended in the package (`SUSPENDED_SOURCES`, src-tauri/src/scrapers.rs) stays silent only if the pinned core
+// can suspend it (`SUSPENDABLE_SOURCES`): an older core would go on asking the source, a name it does not know stops the reader.
+const suspended = readFileSync(path.join(root, 'src-tauri/src/scrapers.rs'), 'utf8')
+  .match(/^const SUSPENDED_SOURCES: &str = "([^"]*)";$/m);
+if (!suspended) {
+  console.error('NOT OK SUSPENDED_SOURCES: not found in src-tauri/src/scrapers.rs');
+  failed = true;
+}
+for (const name of (suspended?.[1] ?? '').split(',').map((part) => part.trim()).filter(Boolean)) {
+  let known = '';
+  try {
+    known = git('core', 'grep', '-h', '^SUSPENDABLE_SOURCES = ', 'HEAD', '--', 'services/visualex/visualex_api/tools/config.py');
+  } catch { /* git grep: nothing found, a core without the switch */ }
+  const ok = known.includes(`"${name}"`);
+  console[ok ? 'log' : 'error'](`${ok ? 'ok' : 'NOT OK'} ${name} suspended${ok ? '' : ': the pinned core cannot suspend it'}`);
+  failed ||= !ok;
 }
 process.exit(failed ? 1 : 0);
