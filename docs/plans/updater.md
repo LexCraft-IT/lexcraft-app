@@ -17,8 +17,24 @@
 - **When it looks.** 60 s after start, then every 6 hours, in a build that has updates (§3) and runs from its own
   place. It never looks from a disk image or a translocated copy, which the install could not replace. A failure (no
   network, no release, a bad answer) writes one line to the shell's log and waits for the next turn: there is no
-  dialog for it. Timeouts: 30 s for `latest.json`, 10 minutes for the archive, so a stalled connection never stops
+  dialog for it, unless the lawyer asked. Timeouts: 30 s for `latest.json`, 10 minutes for the archive, so a stalled connection never stops
   the looks.
+- **«Cerca aggiornamenti…»** (Guglielmo, 23 Dec 2026) asks for a look now: an item of the Impostazioni menu and, on
+  Windows, of the tray's, only in a build that has updates; and the page's button in «Impostazioni → Informazioni».
+  - **The page's button** gives the page no permission. The local server writes the fixed line `LEXCRAFT_UPDATES_CHECK`
+    (`account.rs`), which names no version and no address. The shell tells the server that this build updates itself with
+    `LEXCRAFT_APP_UPDATES=1`; without it the button is not drawn.
+  - **Every click is answered** in the shell's own dialog: up to date (with the version), downloading, could not check,
+    could not download, or, with an update already kept, «Riavvia ora / Più tardi» again, even for a version already
+    announced or whose install failed. From a disk image it says to move the app to Applicazioni.
+  - **One look at a time** (`Desk`): the clicks and the timer share one state, taken under one lock. A click during a
+    look is answered by that look; nothing is downloaded twice, and no look starts while an update waits or is installed.
+  - It only looks: the address, the signature's checks and the install after «Riavvia ora» are the same.
+  - **A dialog the lawyer has not seen is no answer.** A sheet shown while the page loads was answered by itself
+    (measured, 13 December 2026): an answer within 0.3 s, sooner than a hand, does not count, and the dialog is
+    shown again, three times in all. «Riavvia ora» counts from 0.5 s, so the second click of a double one never restarts.
+    One dialog at a time, the prompt always on the window: with the window hidden, a notification takes its place.
+    The buttons cannot be held inactive meanwhile: the dialog library gives no way to reach them.
 - **Download.**
   - The archive is downloaded in the background, then its signature is checked (`Update::download`).
   - It is written to the app's cache folder as `update-<version>.bin` and released from memory. Holding about 50 MB in
@@ -27,9 +43,10 @@
     - the file is deleted;
     - one line is written to the log: `[updater] refused <version>: <reason>`;
     - nothing is shown.
-- **The prompt.** Once per version:
+- **The prompt.** By itself, once per version:
   - a dialog: «È pronta una nuova versione di LexCraft (X.Y.Z). Riavvia per aggiornare: il lavoro salvato resta.»;
-  - its buttons: «Riavvia ora» and «Più tardi»;
+  - its buttons: «Più tardi» (what Return presses) and «Riavvia ora». A dismissed prompt is «Più tardi»; only a click
+    on «Riavvia ora» restarts, even when the prompt comes while the lawyer is writing;
   - the item «Riavvia per aggiornare a X.Y.Z…» in the Impostazioni menu, and on Windows in the tray's menu too. It is
     added once and only renamed for a newer version, and it stays until the restart;
   - «Più tardi» closes the dialog, and the item stays.
