@@ -250,6 +250,9 @@ fn server_command(paths: &Paths) -> Command {
         Some(origin) => command.env("LEXCRAFT_ONLINE_ORIGIN", origin),
         None => command.env_remove("LEXCRAFT_ONLINE_ORIGIN"),
     };
+    // The sign-in asks for the permission to publish in the community (`oauth::SCOPE`, G-850), so the server offers it.
+    // It says nothing without an online origin.
+    command.env("LEXCRAFT_COMMUNITY_WRITE", "1");
     // «Impostazioni → Informazioni» (Guglielmo, 17 Dec 2026): this app's version and the day it was built (build.rs),
     // which the server's /version gives the web; never one from the environment the shell was started from.
     command.env("LEXCRAFT_APP_VERSION", env!("CARGO_PKG_VERSION"));
@@ -467,6 +470,12 @@ mod tests {
             env_of(&server_command(&test_paths(Some("https://example.org"))), "LEXCRAFT_ONLINE_ORIGIN"),
             Some(Some("https://example.org".to_owned()))
         );
+    }
+
+    #[test]
+    fn the_server_offers_publishing_only_because_the_sign_in_asks_for_it() {
+        assert!(crate::oauth::SCOPE.split(' ').any(|scope| scope == "community:write"));
+        assert_eq!(env_of(&server_command(&test_paths(None)), "LEXCRAFT_COMMUNITY_WRITE"), Some(Some("1".to_owned())));
     }
 
     #[test]
