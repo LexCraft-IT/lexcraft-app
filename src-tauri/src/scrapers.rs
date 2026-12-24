@@ -47,10 +47,12 @@ const STDERR_LOG_MAX: u64 = 5 * 1024 * 1024;
 /// The variables a process needs on Windows to start at all; nothing else of the shell's environment is passed.
 const KEPT_VARIABLES: [&str; 4] = ["SystemRoot", "TEMP", "TMP", "PATH"];
 
-/// The sources this version never reads automatically, by the core's names, comma-separated
-/// (`"giustizia_amministrativa"`); empty, none. The lawyer's cache is still read and the page links the official
-/// search. Decided by the two owners and fixed in the package: only a new version changes it. The core reads it as
-/// `SOURCES_OFF`, and `scripts/check-pins.mjs` refuses a name here with a core that would not obey.
+/// The sources this version never reads automatically on the computer, by the core's names, comma-separated
+/// (`"giustizia_amministrativa"`); empty, none. The lawyer's cache is still read. Decided by the two owners and fixed in
+/// the package: only a new version changes it. Read through LexCraft online, the server's own switch decides.
+/// Before a name is written, `core` and `web` must be at the tags that know it (1.92.1 or later): the core obeys it as
+/// `SOURCES_OFF` (`scripts/check-pins.mjs` refuses one that would not), the web tells the lawyer and links the official
+/// search (not checked: an older web only says that the source does not answer).
 const SUSPENDED_SOURCES: &str = "";
 
 /// Where the lawyer reads the sources (G-764).
