@@ -47,6 +47,14 @@ const STDERR_LOG_MAX: u64 = 5 * 1024 * 1024;
 /// The variables a process needs on Windows to start at all; nothing else of the shell's environment is passed.
 const KEPT_VARIABLES: [&str; 4] = ["SystemRoot", "TEMP", "TMP", "PATH"];
 
+/// The sources this version never reads automatically on the computer, by the core's names, comma-separated
+/// (`"giustizia_amministrativa"`); empty, none. The lawyer's cache is still read. Decided by the two owners and fixed in
+/// the package: only a new version changes it. Read through LexCraft online, the server's own switch decides.
+/// Before a name is written, `core` and `web` must be at the tags that know it (1.92.1 or later): the core obeys it as
+/// `SOURCES_OFF` (`scripts/check-pins.mjs` refuses one that would not), the web tells the lawyer and links the official
+/// search (not checked: an older web only says that the source does not answer).
+const SUSPENDED_SOURCES: &str = "";
+
 /// Where the lawyer reads the sources (G-764).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -635,6 +643,7 @@ fn command(paths: &Paths) -> Command {
         .arg(CACHE_MAX_MB.to_string())
         .env_clear()
         .envs(KEPT_VARIABLES.iter().filter_map(|name| std::env::var_os(name).map(|value| (*name, value))))
+        .env("SOURCES_OFF", SUSPENDED_SOURCES)
         .current_dir(&paths.data)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -758,7 +767,10 @@ mod tests {
         let paths = Paths { python: "py".into(), script: "s.py".into(), data: ".".into(), logs: ".".into() };
         let built = command(&paths);
         let names: Vec<String> = built.get_envs().filter_map(|(name, value)| value.map(|_| name.to_string_lossy().into_owned())).collect();
-        assert!(names.iter().all(|name| KEPT_VARIABLES.contains(&name.as_str())), "{names:?}");
+        assert!(names.iter().all(|name| name == "SOURCES_OFF" || KEPT_VARIABLES.contains(&name.as_str())), "{names:?}");
+        // the owners' switch, from the package and never from the computer
+        let off = built.get_envs().find(|(name, _)| *name == "SOURCES_OFF").and_then(|(_, value)| value);
+        assert_eq!(off, Some(std::ffi::OsStr::new(SUSPENDED_SOURCES)));
         let args: Vec<String> = built.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(&args[..2], ["-I", "-B"]);
         assert!(!args.iter().any(|arg| arg.contains("secret")));

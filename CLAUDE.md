@@ -18,7 +18,7 @@ The people who develop here are lawyers first: say plainly when a change carries
 | `core/`, `mcp/`, `web/` | submodules: lexcraft-core, lexcraft-mcp and lexcraft-web, shallow, each at a release tag of its repository `scripts/check-pins.mjs` prints each one's tag and refuses any other commit |
 | `scripts/fetch-node.mjs` | Node's official binary per target triple, its SHA-256 pinned in the script, into `src-tauri/binaries/` |
 | `scripts/fetch-python.mjs`, `scripts/python/<triple>.txt` | the scrapers' Python (lexcraft-core's spec 2026-12-12-desktop-self-hosted-sources §2): CPython 3.12 from python-build-standalone and one wheel per package, every SHA-256 pinned, the core's `requirements-lock.txt` exactly (`scripts/tests/python.test.mjs`); the scrapers from the pinned core, into `src-tauri/resources/{python,scrapers}/` |
-| `src-tauri/src/scrapers.rs` | the scrapers' process beside the server: a new secret on its stdin at each start, its port and the secret handed to the server (`scrapers port=… secret=…`, `scrapers=` when gone), the lawyer's choice of where the sources are read (asked at the first start, G-764; menu «Fonti…») |
+| `src-tauri/src/scrapers.rs` | the scrapers' process beside the server: a new secret on its stdin at each start, its port and the secret handed to the server (`scrapers port=… secret=…`, `scrapers=` when gone), the lawyer's choice of where the sources are read (asked at the first start, G-764; menu «Fonti…»); `SUSPENDED_SOURCES`, the sources this version never reads automatically on the computer (the owners', empty today; online, the server's switch decides) |
 | `scripts/sign-macos-resources.mjs` | `tauri build`'s beforeBundleCommand: with `APPLE_SIGNING_IDENTITY` set (a Developer ID), every Mach-O under `src-tauri/resources/` signed with hardened runtime and timestamp, as notarization requires; without it, nothing |
 | `scripts/macos-notarize.sh` | the release workflow's `apple` job: the built app signed with the Developer ID, notarized and stapled, the update archive and the `.dmg` made again around it (`docs/plans/updater.md` §2a) |
 | `scripts/build-resources.mjs` | the core's and lexcraft-mcp's `build:local` and the web's build, into `src-tauri/resources/` |
@@ -33,7 +33,7 @@ lexcraft-mcp at a release tag.
 ## Commands
 
 ```bash
-git submodule update --init                            # core/, mcp/ and web/ at their pins (not recursive)
+git submodule update --init                            # core/, mcp/, web/ and legal-it/ at their pins (not recursive)
 npm ci && npm test                                     # the configuration's invariants
 node scripts/check-pins.mjs && node scripts/fetch-node.mjs && node scripts/fetch-python.mjs && node scripts/build-resources.mjs
 cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -47,7 +47,8 @@ npx tauri dev                                          # the window, on this com
   origin, and external links open in the system browser (lexcraft-core's spec §6: cookies ignore ports).
 - **Updates (G-673)** exist only in a build of the release workflow (`LEXCRAFT_UPDATES=1`), on a tag from `main`.
   The updater's private key is a secret of the GitHub environment `updater`; only its public key is in
-  `tauri.conf.json`. Nothing is installed without the lawyer's click. `scripts/tests/updater.test.mjs` holds the
+  `tauri.conf.json`. Nothing is installed without the lawyer's click. «Cerca aggiornamenti…» (menu, tray, the page's line
+  `LEXCRAFT_UPDATES_CHECK`) only looks, and one look runs at a time (`updater::Desk`). `scripts/tests/updater.test.mjs` holds the
   configuration and the workflow to `docs/plans/updater.md`.
 - **Secrets.** The database key lives in the system's keychain (macOS) or Credential Manager (Windows) and is
   written only to the local server's stdin, with the launch secret. Never to a file, a log or the environment.
@@ -88,8 +89,8 @@ npx tauri dev                                          # the window, on this com
   `NODE_USE_ENV_PROXY` (`sidecar::NODE_TLS_VARIABLES`): the token must not travel through a weakened TLS. The
   contract with the core's server is lexcraft-core's spec `2026-12-03-desktop-sources-token-design`.
 - **The AI applications' connection to Work (T145)** is the shell's, never the page's: the local server writes
-  `LEXCRAFT_MCP_CONNECT request=<id> client=<claude-desktop|claude-code|other> access=<full|read>` when the lawyer asks
-  in the page, and the shell asks him in a native dialog (the three application names are fixed Italian labels, never
+  `LEXCRAFT_MCP_CONNECT request=<id> client=<claude-desktop|claude-code|cursor|vscode|windsurf|codex|gemini|lm-studio|other> access=<full|read>` when the lawyer asks
+  in the page, and the shell asks him in a native dialog (the applications' names are fixed Italian labels, never
   text from the line; one dialog at a time, a second request is denied). The dialog's buttons are «Non collegare»
   (first: what Return presses), «Collega» (the only yes) and «Annulla» (what Escape answers): the dialog plugin cannot
   name a default button, and it turns a dismissed two-button dialog into its second label, so `mcp::accepted` takes

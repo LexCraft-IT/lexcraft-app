@@ -92,7 +92,7 @@ fn main() {
             // Never from a disk image or a translocated copy: the install could not replace it.
             let settled = std::env::current_exe().map(|exe| !unsettled(&exe)).unwrap_or(false);
             if updater::enabled() && dev_run().is_none() && settled {
-                updater::start(app.handle(), stop_server);
+                updater::start(app.handle());
             }
             // After an update the lawyer asked for, the window opens even in a session started at login (G-673).
             let after_update = updater::take_show_marker(app.handle());
@@ -258,6 +258,7 @@ fn setup_menu(handle: &AppHandle) {
         let sign_out = online.then(|| MenuItem::with_id(handle, SIGN_OUT_MENU_ID, "Esci da LexCraft online", true, None::<&str>)).transpose()?;
         let sources = MenuItem::with_id(handle, SOURCES_MENU_ID, "Fonti e dati…", true, None::<&str>)?;
         let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, Some("CmdOrCtrl+Q"))?;
+        let check = check_updates_item(handle)?;
         let separator = PredefinedMenuItem::separator(handle)?;
         let mut entries: Vec<&dyn IsMenuItem<Wry>> = Vec::new();
         if let Some(item) = &autostart_item {
@@ -268,6 +269,9 @@ fn setup_menu(handle: &AppHandle) {
         }
         entries.push(&sources);
         for item in [&sign_in, &sign_out].into_iter().flatten() {
+            entries.push(item);
+        }
+        if let Some(item) = &check {
             entries.push(item);
         }
         entries.push(&separator);
@@ -316,10 +320,16 @@ fn setup_menu(handle: &AppHandle) {
         // The server stops at RunEvent::Exit.
         QUIT_MENU_ID => app.exit(0),
         updater::RESTART_MENU_ID => updater::install(app),
+        updater::CHECK_MENU_ID => updater::check_now(app),
         _ => {}
     });
     #[cfg(windows)]
     setup_tray(handle);
+}
+
+/// «Cerca aggiornamenti…», only in a build that updates itself.
+fn check_updates_item(handle: &AppHandle) -> tauri::Result<Option<MenuItem<Wry>>> {
+    updater::enabled().then(|| MenuItem::with_id(handle, updater::CHECK_MENU_ID, "Cerca aggiornamenti…", true, None::<&str>)).transpose()
 }
 
 /// On Windows the hidden app is found, opened and quit from its icon in the notification area (G-658).
@@ -329,7 +339,10 @@ fn setup_tray(handle: &AppHandle) {
     let menu = (|| {
         let show = MenuItem::with_id(handle, SHOW_MENU_ID, "Apri LexCraft", true, None::<&str>)?;
         let quit = MenuItem::with_id(handle, QUIT_MENU_ID, "Esci da LexCraft", true, None::<&str>)?;
-        Menu::with_items(handle, &[&show, &quit])
+        match check_updates_item(handle)? {
+            Some(check) => Menu::with_items(handle, &[&show, &check, &quit]),
+            None => Menu::with_items(handle, &[&show, &quit]),
+        }
     })();
     let (Ok(menu), Some(icon)) = (menu, handle.default_window_icon().cloned()) else { return };
     *handle.state::<TrayMenu>().0.lock().unwrap() = Some(menu.clone());
@@ -550,6 +563,12 @@ fn start(handle: &AppHandle, port: &ServerPort) -> Result<sidecar::Server, Strin
                 }
                 if let Err(error) = handle.opener().open_path(calculators.to_string_lossy(), None::<&str>) {
                     eprintln!("[lexcraft] could not show the calculators' folder: {error}");
+                }
+            }
+            account::Line::CheckUpdates => {
+                // The server offers it only where the build updates itself (`LEXCRAFT_APP_UPDATES`): checked again.
+                if updater::enabled() {
+                    updater::check_now(&handle);
                 }
             }
             account::Line::ChooseSources => {

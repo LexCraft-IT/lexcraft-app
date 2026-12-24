@@ -2158,11 +2158,12 @@ dependencies = [
 
 [[package]]
 name = "lexcraft"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "apple-native-keyring-store",
  "getrandom 0.4.3",
  "keyring-core",
+ "rfd",
  "serde_json",
  "sha2 0.10.9",
  "tauri",
