@@ -46,7 +46,7 @@ const CALLS = {
   privacy: ['calcolo_sanzione_gdpr', { tipo_violazione: 'art83_4' }],
   investimenti: ['rendimento_bot', { valore_nominale: 10000, prezzo_acquisto: 9800, giorni_scadenza: 180 }],
   utilita: ['conta_giorni', { data_inizio: '2026-01-01', data_fine: '2026-12-22' }],
-  modelli: ['genera_modello_atto', { tipo_atto: 'precetto' }],
+  modelli: ['genera_modello_atto', { tipo_atto: 'atto_di_precetto' }],
 };
 const breach = { tipo_violazione: 'confidenzialita', categorie_dati: ['dati sanitari'], n_interessati: 2000, dati_particolari: true, impatto: 'alto' };
 /**
