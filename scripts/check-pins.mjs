@@ -20,11 +20,11 @@ for (const sub of ['core', 'mcp', 'web', 'legal-it']) {
     .split('\n')
     .filter((line) => line.startsWith(head) && /refs\/tags\/v\d+\.\d+\.\d+(\^\{\})?$/.test(line))
     .map((line) => line.split('refs/tags/')[1].replace('^{}', ''));
-  // mcp-legal-it from 3.0.1 on: LEGAL_TOOLS and MCP_OUTPUT_DIR, which the calculators rest on, came with 3.0.0, whose
-  // figures of the year outlived it in silence and which taxed conciliation records that are exempt. A beta is
-  // no release tag here (the pattern above).
-  if (sub === 'legal-it' && tags.length > 0 && (/^v[0-2]\./.test(tags[0]) || tags[0] === 'v3.0.0')) {
-    console.error(`NOT OK ${sub} at ${tags[0]}: 3.0.1 or later`);
+  // mcp-legal-it from 3.0.2 on: LEGAL_TOOLS and MCP_OUTPUT_DIR, which the calculators rest on, came with 3.0.0; that one and
+  // 3.0.1 called offences time-barred too early, spared a data breach its communication on a word («non cifrati») and
+  // gave a dismissal's challenge as lost where the law is open. A beta is no release tag here (the pattern above).
+  if (sub === 'legal-it' && tags.length > 0 && /^v(?:[0-2]\.|3\.0\.[01]$)/.test(tags[0])) {
+    console.error(`NOT OK ${sub} at ${tags[0]}: 3.0.2 or later`);
     failed = true;
     continue;
   }
