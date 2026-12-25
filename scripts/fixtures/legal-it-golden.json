@@ -136,6 +136,7 @@
  "compenso_mediatore_familiare": {
   "n_incontri_totali": 4,
   "primo_incontro": "gratuito (informativo)",
+  "compenso_se_tutti_gli_incontri_sono_a_pagamento": 480,
   "incontri_a_pagamento": 3,
   "complessita": "media",
   "n_mediandi": 2,
@@ -147,7 +148,7 @@
   "spese_forfettarie_21pct": 75.6,
   "totale_imponibile": 435.6,
   "note": [
-   "Il primo incontro informativo e' gratuito in pendenza di procedura giudiziaria (art. 6 c. 10 lett. a DM 151/2023)",
+   "Il primo incontro e' contato come gratuito: la legge prevede gratuita solo l'informativa preliminare, e solo in pendenza di una procedura giudiziaria (art. 6 c. 10 lett. a DM 151/2023). Fuori da quel caso, o se l'informativa e' gia' stata data a parte, vale `compenso_se_tutti_gli_incontri_sono_a_pagamento`",
    "Compenso: 40 euro per incontro e per mediando x 1 / 1,5 / 2 secondo la complessita' (art. 8 c. 4-5)",
    "Le spese forfettarie del 21% sono dovute in aggiunta al compenso (art. 8 c. 6); il compenso non le comprende (c. 1)",
    "Oneri e contributi (IVA, cassa) restano esclusi; percorso tipico 8-12 incontri"
@@ -301,9 +302,9 @@
   "quorum_costitutivo_seconda_conv": "N/A: la s.r.l. non ha seconda convocazione per legge (l'atto costitutivo può prevederla)",
   "quorum_costitutivo_unica_conv": "N/A: la s.r.l. non ha seconda convocazione per legge (l'atto costitutivo può prevederla)",
   "quorum_deliberativo": "Maggioranza assoluta del capitale rappresentato (art. 2479-bis co. 3 c.c.)",
-  "raggiunto_costitutivo": false,
-  "raggiunto_deliberativo": false,
-  "delibera_valida": false,
+  "raggiunto_costitutivo": null,
+  "raggiunto_deliberativo": null,
+  "delibera_valida": null,
   "note": "L'atto costitutivo della s.r.l. può derogare ai quorum di legge. Per lo scioglimento la maggioranza delle modifiche discende dal rinvio dell'art. 2487 co. 1 c.c. Non vi è seconda convocazione legale.",
   "riferimento_normativo": "Artt. 2479, 2479-bis, 2484, 2487 c.c."
  },
@@ -405,6 +406,7 @@
   "fattori_analisi": {
    "aggravanti_rilevati": [],
    "attenuanti_rilevati": [],
+   "non_contati": [],
    "precedenti": false,
    "moltiplicatore_applicato": 1
   },
@@ -487,17 +489,43 @@
   ]
  },
  "genera_modello_atto": {
-  "errore": "Tipo atto 'precetto' non trovato nel catalogo",
-  "suggerimenti": [
-   {
-    "tipo_atto": "atto_di_precetto",
-    "descrizione": "Atto di precetto con intimazione di pagamento e calcolo interessi"
-   },
-   {
-    "tipo_atto": "preventivo_precetto",
-    "descrizione": "Preventivo atto di precetto: compensi fase studio/introduttiva"
-   }
+  "tipo_atto": "atto_di_precetto",
+  "categoria": "esecuzione",
+  "descrizione": "Atto di precetto con intimazione di pagamento e calcolo interessi",
+  "campi_obbligatori": [
+   "creditore",
+   "debitore",
+   "titolo_esecutivo",
+   "importo_capitale"
   ],
-  "nota": "Usare tipo_atto='catalogo' per l'elenco completo"
+  "campi_opzionali": [
+   "interessi",
+   "spese"
+  ],
+  "campi_mancanti": [
+   "creditore",
+   "debitore",
+   "titolo_esecutivo",
+   "importo_capitale"
+  ],
+  "tool_calcolo": [
+   "interessi_legali",
+   "interessi_corso_causa",
+   "interessi_acconti",
+   "modello_notula"
+  ],
+  "riferimenti_normativi": [
+   "artt. 479-481 c.p.c."
+  ],
+  "avvertenze": [
+   "Il precetto diventa inefficace se nel termine di novanta giorni dalla sua notificazione non è iniziata l'esecuzione; se contro il precetto è proposta opposizione, il termine rimane sospeso e riprende a decorrere a norma dell'art. 627 c.p.c. (art. 481 c.p.c.)",
+   "Contenuto (art. 480 co. 1-2 c.p.c.): intimazione di adempiere l'obbligo risultante dal titolo esecutivo entro un termine non minore di dieci giorni, salva l'autorizzazione dell'art. 482, con l'avvertimento che, in mancanza, si procederà a esecuzione forzata. A pena di nullità: l'indicazione delle parti, della data di notificazione del titolo esecutivo, se questa è fatta separatamente, o la trascrizione integrale del titolo stesso, quando è richiesta dalla legge",
+   "Il precetto deve altresì contenere l'avvertimento che il debitore può, con l'ausilio di un organismo di composizione della crisi o di un professionista nominato dal giudice, porre rimedio alla situazione di sovraindebitamento (art. 480 co. 2 c.p.c.); deve inoltre contenere l'indicazione del giudice competente per l'esecuzione e, se è sottoscritto dalla parte personalmente, la dichiarazione di residenza o l'elezione di domicilio della parte istante nel comune in cui ha sede il giudice oppure l'indicazione dell'indirizzo di posta elettronica certificata risultante da pubblici elenchi o l'elezione di un domicilio digitale speciale; in mancanza, le opposizioni al precetto si propongono davanti al giudice del luogo in cui è stato notificato (art. 480 co. 3 c.p.c.)",
+   "Compenso del precetto sulla sua tabella del D.M. 55/2014: modello_notula(tipo_procedimento='precetto'), non le fasi di cognizione di parcella_avvocato_civile; come compenso usare totale_onorari: totale_notula comprende già le spese vive stimate (notifica)",
+   "interessi_acconti applica di default il saggio legale dell'art. 1284 co. 1 c.c.: solo se il titolo riconosce il saggio dell'art. 1284 co. 4 c.c. dalla domanda giudiziale, passare saggio='1284_co4' e data_domanda (senza acconti basta interessi_corso_causa)"
+  ],
+  "tool_diretto": "atto_di_precetto",
+  "parametri_fissi": {},
+  "istruzioni": "Chiamare il tool `atto_di_precetto` con i parametri indicati."
  }
 }

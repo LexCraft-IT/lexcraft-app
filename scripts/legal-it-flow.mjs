@@ -2,7 +2,8 @@
 // The calculators (lexcraft-core's spec 2026-12-21-app-calculators-design §7) as the app ships them: mcp-legal-it from
 // src-tauri/resources/legal-it on the app's Python, over stdio, with any connection off this computer refused.
 // One calculation for each of the page's fifteen groups against scripts/fixtures/legal-it-golden.json, which the whole
-// mcp-legal-it of the pinned tag answered on its own (`--record`, below); then the four that write a file.
+// mcp-legal-it of the pinned tag answered on its own (`--record`, below); then the calculators 3.0.2 corrected, against
+// results written out here and never recorded; then the four that write a file.
 //   node scripts/legal-it-flow.mjs [<resources folder>]
 //   node scripts/legal-it-flow.mjs --record <python> <run_server.py>      (after the pin moves: a full install)
 import { spawn } from 'node:child_process';
@@ -45,7 +46,47 @@ const CALLS = {
   privacy: ['calcolo_sanzione_gdpr', { tipo_violazione: 'art83_4' }],
   investimenti: ['rendimento_bot', { valore_nominale: 10000, prezzo_acquisto: 9800, giorni_scadenza: 180 }],
   utilita: ['conta_giorni', { data_inizio: '2026-01-01', data_fine: '2026-12-22' }],
-  modelli: ['genera_modello_atto', { tipo_atto: 'precetto' }],
+  modelli: ['genera_modello_atto', { tipo_atto: 'atto_di_precetto' }],
+};
+const breach = { tipo_violazione: 'confidenzialita', categorie_dati: ['dati sanitari'], n_interessati: 2000, dati_particolari: true, impatto: 'alto' };
+/**
+ * What mcp-legal-it 3.0.1 answered wrongly and 3.0.2 corrects: an offence time-barred too early, a breach of data «not
+ * encrypted» read as encrypted, a dismissal challenged on the Monday after a Sunday given as lost, two wrong totals. The
+ * expected values (its own tests', but for the invoice) are written out here and never recorded: a golden recorded again
+ * would follow a mistake, these do not. Only the fields named are compared; a pattern is looked for in a text, or in any
+ * entry of a list.
+ */
+const CORRECTED = [
+  ['an aggravated recidivism raises the base term', 'prescrizione_reato',
+    { pena_massima_anni: 6, data_commissione: '2016-03-01', interruzioni_giorni: 1, recidiva: 'aggravata' },
+    { termine_base_anni: 9, termine_totale_anni: 13.5, data_prescrizione: '2029-09-01', esito: 'da verificare', prescritto: false }],
+  ['interruptions nobody named leave the outcome open', 'prescrizione_reato',
+    { pena_massima_anni: 8, data_commissione: '2017-01-01' },
+    { data_prudente: '2027-01-01', esito: 'da verificare', prescritto: false }],
+  ['another aggravating circumstance is counted', 'prescrizione_reato',
+    { pena_massima_anni: 8, data_commissione: '2016-03-01', aumento_effetto_speciale_pct: 50 },
+    { termine_base_anni: 12, data_prescrizione: '2028-03-01', prescritto: false }],
+  ['«dati non cifrati» does not spare the communication', 'valutazione_data_breach',
+    { ...breach, misure_protezione: ['dati non cifrati'] },
+    { comunicazione_interessati: true, notifica_garante: true }],
+  ['only data declared unintelligible do', 'valutazione_data_breach',
+    { ...breach, misure_protezione: ['cifratura AES-256'], dati_incomprensibili: true },
+    { comunicazione_interessati: false, notifica_garante: true }],
+  ['a sixtieth day on a Sunday is a doubt on the Monday', 'scadenze_licenziamento',
+    { data_licenziamento: '2026-08-05', data_impugnazione: '2026-10-05' },
+    { scadenze: { impugnazione_stragiudiziale: { data: '2026-10-04', data_se_prorogata_per_festivo: '2026-10-05', stato: /^DUBBIO/ } }, avvertimenti: /^DUBBIO: il 60° giorno/ }],
+  ['and it is late on the Tuesday', 'scadenze_licenziamento',
+    { data_licenziamento: '2026-08-05', data_impugnazione: '2026-10-06' },
+    { scadenze: { impugnazione_stragiudiziale: { stato: /^SCADUTA/ } }, avvertimenti: /inviata oltre i 60 giorni/ }],
+  ['the total of an invoice is not what is left to pay', 'fattura_avvocato',
+    { imponibile: 1000 }, { totale_fattura: 1268.8, netto_a_pagare: 1068.8 }],
+  ['brothers and sisters alone leave the whole estate disposable', 'calcolo_eredita',
+    { massa_ereditaria: 300000, eredi: { coniuge: false, figli: 0, ascendenti: false, fratelli: 2 } }, { quota_disponibile: 300000 }],
+];
+const holds = (expected, got) => {
+  if (expected instanceof RegExp) return [got].flat().some((text) => typeof text === 'string' && expected.test(text));
+  if (expected && typeof expected === 'object') return Object.entries(expected).every(([key, value]) => holds(value, got?.[key]));
+  return got === expected;
 };
 const lawyer = { nome: `${P} Caia`, cf: 'XXXXXX00X00X000X', foro: 'Milano' };
 const FILES = {
@@ -64,7 +105,7 @@ const check = (name, ok, detail = '') => {
   console.log(`${ok ? 'ok' : 'NOT OK'} - ${name}${ok ? '' : `: ${detail}`}`);
 };
 
-const names = [...Object.values(CALLS).map(([name]) => name), ...Object.keys(FILES)];
+const names = [...new Set([...Object.values(CALLS).map(([name]) => name), ...CORRECTED.map(([, name]) => name), ...Object.keys(FILES)])];
 const started = Date.now();
 const child = spawn(python, recording ? ['-I', '-B', '-X', 'utf8', main] : ['-I', '-B', '-X', 'utf8', '-c', OFFLINE, main], {
   cwd: base,
@@ -119,6 +160,11 @@ try {
     mkdirSync(path.dirname(GOLDEN), { recursive: true });
     writeFileSync(GOLDEN, `${JSON.stringify(golden, null, 1)}\n`);
   } else {
+    for (const [what, name, args, expected] of CORRECTED) {
+      const answer = await request('tools/call', { name, arguments: args });
+      const got = result(answer);
+      check(`corrected in 3.0.2: ${name}, ${what}`, answer.isError !== true && holds(expected, got), JSON.stringify(got).slice(0, 1500));
+    }
     for (const [name, args] of Object.entries(FILES)) {
       const before = new Set(readdirSync(out));
       const answer = await request('tools/call', { name, arguments: args });
